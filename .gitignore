@@ -1,0 +1,19 @@
+# Secrets & activation locale (NE JAMAIS COMMITER)
+**/pin_config.json
+pin_config.json
+activation.json
+
+# Artefacts de build & paquets binaires (distribués via GitHub Releases)
+dist/
+build/
+*.dmg
+*.spec
+
+# Environnements virtuels & caches Python / tests / macOS
+.build_venv/
+.build_venv_win64/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log

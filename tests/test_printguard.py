@@ -1,0 +1,1494 @@
+"""
+Automated end-to-end tests for PrintGuard Pro prepress engine, Action Lists,
+annotated reports, inspector rendering, edge cases (rotation, SMask, OCG,
+color fidelity, crop-mark preservation, CORS origin guard), PIN hardware-bound
+activation, and Flask API.
+"""
+from __future__ import annotations
+
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import fitz
+import numpy as np
+import pymupdf
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from unittest.mock import patch
+
+from engine import color_profiles
+from engine.action_lists import BUILTIN_ACTION_LISTS, run_action_list
+from engine.hotfolder import HotfolderManager
+from engine.hotfolder_icons import (
+    DESKTOP_INPUT_NAME,
+    DESKTOP_OUTPUT_NAME,
+    generate_folder_icon_png,
+    setup_hotfolder_desktop,
+)
+from engine.inspector_editor import render_page_png, update_page_boxes_mm
+from engine.pdf_analyzer import analyze_pdf
+from engine.pin_auth import PinAuthManager, save_pin_config
+from engine.preflight_profiles import BUILTIN_PROFILES
+from engine.report_generator import create_annotated_pdf, create_html_report
+from engine.updater import UpdateManager, is_newer_version, is_trusted_github_url, parse_version
+import server
+
+
+def _create_defective_pdf(path: Path) -> Path:
+    """Create an A4 PDF with intentional prepress defects for verification."""
+    doc = fitz.open()
+    page = doc.new_page(width=595.28, height=841.89)
+
+    img = Image.new("RGB", (200, 200), (220, 40, 60))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    page.insert_image(fitz.Rect(0, 0, 200, 200), stream=buf.getvalue())
+
+    page.draw_rect(fitz.Rect(0, 220, 300, 350), color=(0.1, 0.2, 0.9), width=0.1)
+    page.insert_text((40, 400), "Texte noir RVB 10pt test", fontsize=10, color=(0.02, 0.02, 0.02))
+    page.insert_text((40, 430), "Titre couleur RVB", fontsize=16, color=(0.9, 0.1, 0.1))
+
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+class TestPrintGuardPro(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.work = Path(self.tmp_dir.name)
+        self.sample_pdf = _create_defective_pdf(self.work / "flyer_defective.pdf")
+
+        # Configure an isolated temporary PinAuthManager unlocked for API tests
+        self._orig_auth = server.AUTH
+        self._orig_hotfolder = server.HOTFOLDER
+        self._orig_updater = server.UPDATER
+        self.pin_cfg = self.work / "pin_config.json"
+        self.act_file = self.work / "activation.json"
+        save_pin_config(self.pin_cfg, "123456")
+        server.AUTH = PinAuthManager(self.pin_cfg, self.act_file, machine_uuid_fn=lambda: "TEST-MAC-UUID-001")
+        server.AUTH.unlock("123456")
+        server.HOTFOLDER = HotfolderManager(
+            root_dir=self.work / "hotfolder",
+            profiles_dir=self.work / "profiles",
+            actions_dir=self.work / "actions",
+            desktop_dir=self.work / "desktop",
+            auth_check_fn=lambda: server.AUTH.is_activated(),
+            notify_fn=lambda *args: None,
+        )
+        server.UPDATER = UpdateManager(
+            current_version="1.1.0",
+            github_repo="varendrack/pdfguardpro",
+            cache_path=self.work / "update_cache.json",
+            downloads_dir=self.work / "updates",
+            fetch_json_fn=lambda url, timeout=8: (404, {}),
+        )
+
+    def tearDown(self) -> None:
+        server.HOTFOLDER.stop()
+        server.UPDATER = self._orig_updater
+        server.HOTFOLDER = self._orig_hotfolder
+        server.AUTH = self._orig_auth
+        self.tmp_dir.cleanup()
+
+    def test_preflight_detects_defects(self) -> None:
+        analysis = analyze_pdf(self.sample_pdf, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertEqual(analysis["status"], "FAILED")
+        codes = {i["code"] for i in analysis["issues"]}
+        self.assertIn("MISSING_TRIMBOX", codes)
+        self.assertIn("LOW_DPI_CRITICAL", codes)
+        self.assertIn("RGB_IMAGE", codes)
+        self.assertIn("HAIRLINE_STROKE", codes)
+        self.assertIn("RGB_TEXT_OR_VECTOR", codes)
+        self.assertEqual(len(analysis["pages"]), 1)
+        self.assertGreater(len(analysis["pages"][0]["objects"]), 0)
+
+    def test_action_list_prepare_offset_fixes_boxes_bleed_and_cmyk(self) -> None:
+        steps = BUILTIN_ACTION_LISTS["prepare_offset_print"]["steps"]
+        fixed_path = self.work / "flyer_fixed.pdf"
+        res = run_action_list(self.sample_pdf, steps=steps, output_path=fixed_path)
+        self.assertTrue(fixed_path.exists())
+        self.assertEqual(res["steps_executed"], len(steps))
+
+        post = analyze_pdf(fixed_path, BUILTIN_PROFILES["offset_cmyk_300"])
+        page0 = post["pages"][0]
+        self.assertTrue(page0["boxes_declared"]["TrimBox"])
+        self.assertTrue(page0["boxes_declared"]["BleedBox"])
+        self.assertGreaterEqual(page0["bleed_margins_mm"]["left"], 2.9)
+        self.assertGreaterEqual(page0["bleed_margins_mm"]["right"], 2.9)
+
+        codes_after = {i["code"] for i in post["issues"]}
+        self.assertNotIn("MISSING_TRIMBOX", codes_after)
+        self.assertNotIn("INSUFFICIENT_BLEEDBOX", codes_after)
+        self.assertNotIn("RGB_IMAGE", codes_after)
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes_after)
+
+    def test_prepare_offset_preserves_existing_bleed_and_crop_marks(self) -> None:
+        print_pdf = self.work / "print_with_marks.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=468, height=642)
+        p.set_trimbox(fitz.Rect(24, 24, 444, 618))
+        p.set_bleedbox(fitz.Rect(9.8, 9.8, 458.2, 632.2))
+        p.draw_line(fitz.Point(0, 24), fitz.Point(9, 24), color=(0, 0, 0), width=0.5)
+        p.draw_line(fitz.Point(24, 0), fitz.Point(24, 9), color=(0, 0, 0), width=0.5)
+        p.draw_line(fitz.Point(459, 618), fitz.Point(468, 618), color=(0, 0, 0), width=0.5)
+        p.draw_rect(fitz.Rect(40, 40, 200, 200), fill=(0.1, 0.5, 0.8))
+        doc.save(str(print_pdf))
+        doc.close()
+
+        fixed = self.work / "print_with_marks_fixed.pdf"
+        run_action_list(
+            print_pdf,
+            steps=BUILTIN_ACTION_LISTS["prepare_offset_print"]["steps"],
+            output_path=fixed,
+        )
+        d_out = fitz.open(str(fixed))
+        p_out = d_out[0]
+        self.assertAlmostEqual(p_out.mediabox.width, 468.0, delta=0.1)
+        self.assertAlmostEqual(p_out.mediabox.height, 642.0, delta=0.1)
+        self.assertAlmostEqual(p_out.trimbox.width, 420.0, delta=0.1)
+        self.assertAlmostEqual(p_out.bleedbox.x0, 9.8, delta=0.2)
+        outer_marks = [
+            d for d in p_out.get_drawings()
+            if d["rect"].x0 < 9.5 or d["rect"].y0 < 9.5 or d["rect"].x1 > 458.5
+        ]
+        self.assertGreaterEqual(len(outer_marks), 3)
+        d_out.close()
+
+    def test_prepare_offset_keeps_crop_marks_when_bleedbox_missing(self) -> None:
+        no_bleed_pdf = self.work / "marks_no_bleedbox.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=468, height=642)
+        p.set_trimbox(fitz.Rect(24, 24, 444, 618))
+        p.draw_line(fitz.Point(0, 24), fitz.Point(12, 24), color=(0, 0, 0), width=0.5)
+        p.draw_line(fitz.Point(24, 0), fitz.Point(24, 12), color=(0, 0, 0), width=0.5)
+        p.draw_rect(fitz.Rect(24, 24, 444, 618), fill=(0.05, 0.6, 0.5))
+        doc.save(str(no_bleed_pdf))
+        doc.close()
+
+        fixed = self.work / "marks_no_bleedbox_fixed.pdf"
+        run_action_list(
+            no_bleed_pdf,
+            steps=BUILTIN_ACTION_LISTS["prepare_offset_print"]["steps"],
+            output_path=fixed,
+        )
+        d_out = fitz.open(str(fixed))
+        p_out = d_out[0]
+        self.assertGreaterEqual(p_out.mediabox.width, 468.0)
+        self.assertGreaterEqual(p_out.mediabox.height, 642.0)
+        post = analyze_pdf(fixed, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertGreaterEqual(post["pages"][0]["bleed_margins_mm"]["left"], 2.9)
+        outer_marks = [
+            d for d in p_out.get_drawings()
+            if d["rect"].x0 < 14.0 or d["rect"].y0 < 14.0
+        ]
+        self.assertGreaterEqual(len(outer_marks), 2)
+        d_out.close()
+
+    def test_annotated_pdf_and_html_report(self) -> None:
+        analysis = analyze_pdf(self.sample_pdf, BUILTIN_PROFILES["offset_cmyk_300"])
+        ann_pdf = create_annotated_pdf(self.sample_pdf, analysis, self.work / "ann.pdf")
+        self.assertTrue(ann_pdf.exists())
+        doc = fitz.open(str(ann_pdf))
+        annots = list(doc[0].annots() or [])
+        self.assertGreater(len(annots), 0)
+        self.assertTrue(str(annots[0].info.get("title", "")).startswith("PrintGuard Pro"))
+        doc.close()
+
+        html_out = create_html_report(analysis, self.work / "report.html")
+        self.assertTrue(html_out.exists())
+        self.assertIn("PrintGuard Pro", html_out.read_text(encoding="utf-8"))
+
+    def test_inspector_render_and_rotated_box_edit(self) -> None:
+        rot_pdf = self.work / "rotated90.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=620, height=867)
+        p.set_trimbox(fitz.Rect(20, 20, 600, 847))
+        p.set_bleedbox(fitz.Rect(10, 10, 610, 857))
+        p.set_rotation(90)
+        p.draw_rect(fitz.Rect(40, 40, 200, 140), color=(0, 0, 1), width=1.0)
+        doc.save(str(rot_pdf))
+        doc.close()
+
+        analysis = analyze_pdf(rot_pdf, BUILTIN_PROFILES["offset_cmyk_300"])
+        p0 = analysis["pages"][0]
+        self.assertEqual(p0["display_rect_pt"], [0.0, 0.0, 867.0, 620.0])
+        self.assertGreater(p0["boxes_mm"]["TrimBox"]["width_mm"], p0["boxes_mm"]["TrimBox"]["height_mm"])
+
+        png = render_page_png(rot_pdf, page_num=1, dpi=96, tac_overlay=True)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+
+        edited = update_page_boxes_mm(
+            rot_pdf,
+            page_num=1,
+            trim_mm={"x0": 5, "y0": 5, "width_mm": 250, "height_mm": 180},
+            bleed_margin_mm=3.0,
+            output_path=self.work / "rot_edited.pdf",
+        )
+        post = analyze_pdf(edited, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertAlmostEqual(post["pages"][0]["boxes_mm"]["TrimBox"]["width_mm"], 250.0, delta=0.5)
+
+    def test_smask_preserved_on_cmyk_and_downsample(self) -> None:
+        alpha_pdf = self.work / "alpha_logo.pdf"
+        rgba = Image.new("RGBA", (800, 800), (220, 40, 60, 128))
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG")
+        doc = fitz.open()
+        p = doc.new_page(width=200, height=200)
+        p.insert_image(fitz.Rect(20, 20, 120, 120), stream=buf.getvalue())
+        doc.save(str(alpha_pdf))
+        doc.close()
+
+        out_pdf = self.work / "alpha_cmyk_downsampled.pdf"
+        run_action_list(
+            alpha_pdf,
+            steps=[
+                {"action": "convert_rgb_to_cmyk", "params": {"convert_images": True, "convert_vectors": True}},
+                {"action": "downsample_images", "params": {"target_dpi": 300, "trigger_dpi": 350}},
+            ],
+            output_path=out_pdf,
+        )
+        d2 = fitz.open(str(out_pdf))
+        info = d2[0].get_image_info(xrefs=True)[0]
+        self.assertIn("CMYK", info["cs-name"].upper())
+        self.assertTrue(info["has-mask"])
+        pix = d2[0].get_pixmap(alpha=True)
+        self.assertLess(pix.pixel(70, 70)[3], 180)
+        d2.close()
+
+    def test_hidden_ocg_removal_and_cmyk_maroon_safety(self) -> None:
+        ocg_pdf = self.work / "ocg_and_color.pdf"
+        doc = fitz.open()
+        oc_hidden = doc.add_ocg("GuideHidden", on=False)
+        p = doc.new_page(width=300, height=300)
+        p.draw_rect(fitz.Rect(10, 10, 80, 80), color=(1, 0, 0), oc=oc_hidden)
+        doc.save(str(ocg_pdf))
+        doc.close()
+
+        d2 = fitz.open(str(ocg_pdf))
+        c_xref = d2[0].get_contents()[0]
+        raw = d2.xref_stream(c_xref).decode("latin1")
+        raw += "\n0.55 0.9 0.9 0.6 k\n0.7 0.68 0.68 0.9 k\n"
+        d2.update_stream(c_xref, raw.encode("latin1"))
+        ocg_pdf2 = self.work / "ocg_and_color_v2.pdf"
+        d2.save(str(ocg_pdf2))
+        d2.close()
+
+        out_pdf = self.work / "ocg_cleaned.pdf"
+        run_action_list(
+            ocg_pdf2,
+            steps=[
+                {"action": "remove_hidden_layers", "params": {}},
+                {"action": "enforce_black_text", "params": {"threshold": 0.15}},
+            ],
+            output_path=out_pdf,
+        )
+        d3 = fitz.open(str(out_pdf))
+        self.assertEqual(d3.get_ocgs(), {})
+        cleaned_stream = d3[0].read_contents().decode("latin1")
+        self.assertNotIn("/OC /MC0 BDC", cleaned_stream)
+        self.assertIn("0.55 0.9 0.9 0.6 k", cleaned_stream)
+        self.assertIn("0 0 0 1 k", cleaned_stream)
+        d3.close()
+
+    def test_cmyk_text_not_falsely_flagged_as_rgb(self) -> None:
+        mixed_pdf = self.work / "mixed_cmyk_text_rgb_img.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=300, height=300)
+        img = Image.new("RGB", (300, 300), (10, 120, 200))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        p.insert_image(fitz.Rect(10, 10, 80, 80), stream=buf.getvalue())
+        doc.save(str(mixed_pdf))
+        doc.close()
+
+        d2 = fitz.open(str(mixed_pdf))
+        p2 = d2[0]
+        p2.insert_text((20, 150), "Cyan CMJN", fontsize=12)
+        c_xref = p2.get_contents()[-1]
+        s = d2.xref_stream(c_xref).decode("latin1").replace("0 g", "1 0 0 0 k")
+        d2.update_stream(c_xref, s.encode("latin1"))
+        mixed_pdf2 = self.work / "mixed_cmyk_text_rgb_img_v2.pdf"
+        d2.save(str(mixed_pdf2))
+        d2.close()
+
+        analysis = analyze_pdf(mixed_pdf2, BUILTIN_PROFILES["offset_cmyk_300"])
+        codes = [i["code"] for i in analysis["issues"]]
+        self.assertIn("RGB_IMAGE", codes)
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes)
+
+    def test_clamp_tac_and_flatten(self) -> None:
+        high_tac_pdf = self.work / "high_tac.pdf"
+        cmyk_img = Image.new("CMYK", (120, 120), (255, 255, 255, 255))
+        buf = io.BytesIO()
+        cmyk_img.save(buf, format="JPEG", quality=95)
+        doc = fitz.open()
+        p = doc.new_page(width=300, height=300)
+        p.insert_image(fitz.Rect(20, 20, 140, 140), stream=buf.getvalue())
+        doc.save(str(high_tac_pdf))
+        doc.close()
+
+        pre = analyze_pdf(high_tac_pdf, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertGreater(pre["pages"][0]["tac"]["max_tac_percent"], 320.0)
+
+        clamped_pdf = self.work / "clamped.pdf"
+        run_action_list(
+            high_tac_pdf,
+            steps=[{"action": "clamp_tac", "params": {"max_tac": 280.0}}],
+            output_path=clamped_pdf,
+        )
+        post = analyze_pdf(clamped_pdf, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertLessEqual(post["pages"][0]["tac"]["max_tac_percent"], 295.0)
+
+        flat_pdf = self.work / "flat.pdf"
+        run_action_list(
+            high_tac_pdf,
+            steps=[{"action": "flatten_transparencies", "params": {"dpi": 150}}],
+            output_path=flat_pdf,
+        )
+        self.assertTrue(flat_pdf.exists())
+
+        res_same = run_action_list(
+            flat_pdf,
+            steps=[{"action": "set_page_boxes", "params": {"bleed_mm": 3.0, "margin_mm": 5.0}}],
+            output_path=flat_pdf,
+        )
+        self.assertEqual(res_same["steps_executed"], 1)
+
+    def test_flask_api_and_origin_security(self) -> None:
+        client = server.app.test_client()
+        r_health = client.get("/api/health")
+        self.assertEqual(r_health.status_code, 200)
+        self.assertEqual(r_health.get_json()["app_name"], "PrintGuard Pro")
+        self.assertEqual(
+            client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.get("/api/health", headers={"Origin": "http://127.0.0.1:47821"}).status_code,
+            200,
+        )
+        self.assertEqual(client.get("/api/profiles").status_code, 200)
+        self.assertEqual(client.get("/api/action-lists").status_code, 200)
+
+        r_ana = client.post(
+            "/api/analyze",
+            json={"path": str(self.sample_pdf), "profile_id": "offset_cmyk_300"},
+        )
+        self.assertEqual(r_ana.status_code, 200)
+        self.assertEqual(r_ana.get_json()["status"], "FAILED")
+
+        r_img = client.get(f"/api/page-image?path={self.sample_pdf}&page=1&dpi=72&tac=1")
+        self.assertEqual(r_img.status_code, 200)
+        self.assertEqual(r_img.mimetype, "image/png")
+
+        r_fix = client.post(
+            "/api/run-action-list",
+            json={
+                "path": str(self.sample_pdf),
+                "action_list_id": "convert_to_cmyk_and_pure_k",
+                "output_path": str(self.work / "api_fixed.pdf"),
+            },
+        )
+        self.assertEqual(r_fix.status_code, 200)
+        self.assertTrue(Path(r_fix.get_json()["output_path"]).exists())
+
+    def test_upload_state_isolation_acrobat_sync_and_page_objects(self) -> None:
+        client = server.app.test_client()
+        orig_uploads = server.UPLOADS_DIR
+        server.UPLOADS_DIR = self.work / "uploads"
+        try:
+            client.post("/api/analyze", json={"path": str(self.sample_pdf), "profile_id": "offset_cmyk_300"})
+            sync_before = client.get("/api/health").get_json()["acrobat_sync_ts"]
+
+            doc12 = fitz.open()
+            for idx in range(12):
+                p = doc12.new_page(width=200, height=200)
+                p.insert_text((20, 40), f"Page {idx + 1}")
+            pdf12 = self.work / "multi12.pdf"
+            doc12.save(str(pdf12))
+            doc12.close()
+
+            with open(pdf12, "rb") as fh:
+                r_up = client.post("/api/upload-pdf", data={"file": (fh, "multi12.pdf")})
+            self.assertEqual(r_up.status_code, 200)
+            st_after_up = client.get("/api/state").get_json()
+            self.assertIsNone(st_after_up["last_analysis"])
+            self.assertEqual(st_after_up["acrobat_sync_ts"], sync_before)
+
+            ana12 = client.post(
+                "/api/analyze",
+                json={"path": r_up.get_json()["path"], "profile_id": "offset_cmyk_300"},
+            ).get_json()
+            self.assertFalse(ana12["pages"][0]["objects_deferred"])
+            self.assertTrue(ana12["pages"][11]["objects_deferred"])
+            self.assertEqual(ana12["pages"][11]["objects"], [])
+
+            r_objs = client.get(f"/api/page-objects?path={r_up.get_json()['path']}&page=12")
+            self.assertEqual(r_objs.status_code, 200)
+            self.assertGreater(len(r_objs.get_json()["objects"]), 0)
+
+            r_unreadable = client.post(
+                "/api/acrobat/sync",
+                json={"path": str(self.work / "nonexistent_tcc.pdf"), "action": "open_studio", "open_browser": False},
+            )
+            self.assertEqual(r_unreadable.status_code, 200)
+            self.assertTrue(r_unreadable.get_json()["needs_copy"])
+
+            r_sync = client.post(
+                "/api/acrobat/sync",
+                json={"path": str(pdf12), "action": "open_studio", "current_page": 3, "open_browser": False},
+            )
+            self.assertEqual(r_sync.status_code, 200)
+            self.assertTrue(r_sync.get_json()["queued"])
+            st_after_sync = client.get("/api/state").get_json()
+            self.assertGreater(st_after_sync["acrobat_sync_ts"], sync_before)
+            self.assertEqual(st_after_sync["acrobat_page"], 3)
+            self.assertIsNone(st_after_sync["last_analysis"])
+
+            raw_pdf_bytes = self.sample_pdf.read_bytes()
+            r_up_bin = client.post(
+                "/api/acrobat/upload?filename=streamed_doc.pdf&action=open_studio&open_browser=0&current_page=2",
+                data=raw_pdf_bytes,
+                content_type="application/pdf",
+            )
+            self.assertEqual(r_up_bin.status_code, 200)
+            up_bin_json = r_up_bin.get_json()
+            self.assertTrue(up_bin_json["queued"])
+            self.assertTrue(Path(up_bin_json["path"]).exists())
+            st_after_bin = client.get("/api/state").get_json()
+            self.assertEqual(st_after_bin["acrobat_page"], 2)
+            self.assertGreater(st_after_bin["acrobat_sync_ts"], st_after_sync["acrobat_sync_ts"])
+
+            r_up_ann = client.post(
+                "/api/acrobat/upload?filename=streamed_ann.pdf&action=annotate&open_in_acrobat=0",
+                data=raw_pdf_bytes,
+                content_type="application/pdf",
+            )
+            self.assertEqual(r_up_ann.status_code, 200)
+            ann_json = r_up_ann.get_json()
+            self.assertGreater(ann_json["errors"], 0)
+            self.assertTrue(Path(ann_json["annotated_path"]).exists())
+
+            r_bad_bin = client.post(
+                "/api/acrobat/upload?filename=bad.pdf",
+                data=b"not a pdf",
+                content_type="application/pdf",
+            )
+            self.assertEqual(r_bad_bin.status_code, 400)
+        finally:
+            server.UPLOADS_DIR = orig_uploads
+
+    def test_pin_auth_unconfigured_lockout_hardware_binding_and_relock(self) -> None:
+        client = server.app.test_client()
+
+        # 1. Unconfigured PIN blocks /api/analyze with 401 and pin_configured=false
+        unconf_cfg = self.work / "missing_pin.json"
+        unconf_act = self.work / "missing_act.json"
+        server.AUTH = PinAuthManager(unconf_cfg, unconf_act, machine_uuid_fn=lambda: "MAC-A")
+        r_unconf = client.post("/api/analyze", json={"path": str(self.sample_pdf)})
+        self.assertEqual(r_unconf.status_code, 401)
+        self.assertFalse(r_unconf.get_json()["pin_configured"])
+
+        # 2. Configured PIN blocks /api/analyze & /api/acrobat/upload until unlocked
+        cfg_b = self.work / "pin_b.json"
+        act_b = self.work / "act_b.json"
+        save_pin_config(cfg_b, "778899")
+        server.AUTH = PinAuthManager(cfg_b, act_b, machine_uuid_fn=lambda: "MAC-A")
+
+        self.assertEqual(client.post("/api/analyze", json={"path": str(self.sample_pdf)}).status_code, 401)
+        self.assertEqual(
+            client.post(
+                "/api/acrobat/upload?filename=test.pdf",
+                data=self.sample_pdf.read_bytes(),
+                content_type="application/pdf",
+            ).status_code,
+            401,
+        )
+
+        # 3. Wrong PIN fails and triggers cooldown (429) on 5th consecutive failure
+        for _ in range(4):
+            r_bad = client.post("/api/auth/unlock", json={"pin": "000000"})
+            self.assertEqual(r_bad.status_code, 401)
+        r_lockout = client.post("/api/auth/unlock", json={"pin": "000000"})
+        self.assertEqual(r_lockout.status_code, 429)
+        self.assertGreater(r_lockout.get_json()["cooldown_seconds"], 0)
+
+        # 4. Correct PIN unlocks (resetting lockout window for test verification)
+        server.AUTH._lockout_until = 0.0
+        r_ok = client.post("/api/auth/unlock", json={"pin": "778899"})
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertTrue(act_b.exists())
+        self.assertEqual(
+            client.post("/api/analyze", json={"path": str(self.sample_pdf)}).status_code,
+            200,
+        )
+
+        # 5. Copying activation.json to another Mac UUID immediately invalidates activation
+        other_mac_auth = PinAuthManager(cfg_b, act_b, machine_uuid_fn=lambda: "MAC-B-STOLEN")
+        self.assertFalse(other_mac_auth.is_activated())
+
+        # 6. POST /api/auth/lock revokes activation (401 again)
+        r_lock = client.post("/api/auth/lock")
+        self.assertEqual(r_lock.status_code, 200)
+        self.assertEqual(client.post("/api/analyze", json={"path": str(self.sample_pdf)}).status_code, 401)
+
+    def test_progress_callbacks_and_api_progress_endpoint(self) -> None:
+        analyze_events = []
+        analyze_pdf(
+            self.sample_pdf,
+            BUILTIN_PROFILES["offset_cmyk_300"],
+            progress_cb=analyze_events.append,
+        )
+        analyze_stages = [e["stage"] for e in analyze_events]
+        self.assertEqual(analyze_stages[0], "reading")
+        self.assertIn("analyzing", analyze_stages)
+        self.assertEqual(analyze_stages[-1], "finalizing")
+        analyzing_ev = next(e for e in analyze_events if e["stage"] == "analyzing")
+        self.assertEqual(analyzing_ev["page"], 1)
+        self.assertEqual(analyzing_ev["total_pages"], 1)
+
+        steps = BUILTIN_ACTION_LISTS["prepare_offset_print"]["steps"]
+        fix_events = []
+        fixed_out = self.work / "progress_fixed.pdf"
+        run_action_list(
+            self.sample_pdf,
+            steps=steps,
+            output_path=fixed_out,
+            progress_cb=fix_events.append,
+        )
+        fix_stages = [e["stage"] for e in fix_events]
+        self.assertEqual(fix_stages[0], "opening")
+        fixing_events = [e for e in fix_events if e["stage"] == "fixing"]
+        self.assertEqual([e["step_index"] for e in fixing_events], list(range(len(steps))))
+        self.assertEqual(fix_stages[-2:], ["saving", "saved"])
+
+        client = server.app.test_client()
+
+        r_an = client.post(
+            "/api/analyze",
+            json={
+                "path": str(self.sample_pdf),
+                "profile_id": "offset_cmyk_300",
+                "job_id": "test-analyze-1",
+            },
+        )
+        self.assertEqual(r_an.status_code, 200)
+        r_prog_an = client.get("/api/progress?job_id=test-analyze-1")
+        self.assertEqual(r_prog_an.status_code, 200)
+        prog_an = r_prog_an.get_json()
+        self.assertFalse(prog_an["active"])
+        self.assertEqual(prog_an["stage"], "done")
+        self.assertEqual(prog_an["percent"], 100)
+
+        r_fix = client.post(
+            "/api/run-action-list",
+            json={
+                "path": str(self.sample_pdf),
+                "action_list_id": "prepare_offset_print",
+                "output_path": str(self.work / "api_progress_fixed.pdf"),
+                "profile_id": "offset_cmyk_300",
+                "job_id": "test-fix-1",
+            },
+        )
+        self.assertEqual(r_fix.status_code, 200)
+        r_prog_fix = client.get("/api/progress?job_id=test-fix-1")
+        self.assertEqual(r_prog_fix.status_code, 200)
+        prog_fix = r_prog_fix.get_json()
+        self.assertFalse(prog_fix["active"])
+        self.assertEqual(prog_fix["stage"], "done")
+        self.assertEqual(prog_fix["percent"], 100)
+
+        r_index = client.get("/")
+        self.assertEqual(r_index.status_code, 200)
+        html = r_index.get_data(as_text=True)
+        self.assertIn('id="operation-loader"', html)
+        self.assertIn('id="page-render-loader"', html)
+        self.assertIn('id="tab-hotfolder"', html)
+
+    def test_hotfolder_icons_and_desktop_symlinks(self) -> None:
+        icon_in = generate_folder_icon_png("depot", self.work / "depot_icon.png")
+        icon_out = generate_folder_icon_png("sortie", self.work / "sortie_icon.png")
+        self.assertTrue(icon_in.exists())
+        self.assertTrue(icon_out.exists())
+        with Image.open(icon_in) as im_in, Image.open(icon_out) as im_out:
+            self.assertEqual(im_in.size, (512, 512))
+            self.assertEqual(im_out.size, (512, 512))
+            self.assertGreater(im_in.getbbox()[2], 100)
+            self.assertGreater(im_out.getbbox()[2], 100)
+
+        fake_desktop = self.work / "FakeDesktop"
+        fake_desktop.mkdir()
+        res = setup_hotfolder_desktop(self.work / "hf_root", desktop_dir=fake_desktop, apply_icons=False)
+        self.assertTrue(res["desktop_links_ok"])
+        link_in = fake_desktop / DESKTOP_INPUT_NAME
+        link_out = fake_desktop / DESKTOP_OUTPUT_NAME
+        self.assertTrue(link_in.is_symlink())
+        self.assertTrue(link_out.is_symlink())
+        self.assertEqual(link_in.resolve(), (self.work / "hf_root" / "Depot").resolve())
+        self.assertEqual(link_out.resolve(), (self.work / "hf_root" / "Sortie").resolve())
+
+        # Existing real non-symlink folder must never be deleted or overwritten
+        fake_desktop_2 = self.work / "FakeDesktop2"
+        fake_desktop_2.mkdir()
+        existing_real = fake_desktop_2 / DESKTOP_INPUT_NAME
+        existing_real.mkdir()
+        sentinel = existing_real / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        res2 = setup_hotfolder_desktop(self.work / "hf_root2", desktop_dir=fake_desktop_2, apply_icons=False)
+        self.assertFalse(res2["desktop_links_ok"])
+        self.assertTrue(sentinel.exists())
+
+    def test_hotfolder_auto_processing_archive_and_error_handling(self) -> None:
+        hf = server.HOTFOLDER
+        # Ignored metadata files inside Depot
+        (hf.input_dir / ".DS_Store").write_bytes(b"junk")
+        (hf.input_dir / "Icon\r").write_bytes(b"icon")
+
+        # Copy defective PDF into Depot
+        drop1 = hf.input_dir / "brochure.pdf"
+        drop1.write_bytes(self.sample_pdf.read_bytes())
+
+        # Locked state must skip processing
+        server.AUTH.lock()
+        self.assertEqual(hf.scan_once(require_stability=False), [])
+        self.assertTrue(drop1.exists())
+        server.AUTH.unlock("123456")
+
+        # First stability pass records file without immediate processing
+        self.assertEqual(hf.scan_once(require_stability=True), [])
+        self.assertTrue(drop1.exists())
+
+        # Second stability pass sees identical size/mtime and processes file
+        records = hf.scan_once(require_stability=True)
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertNotEqual(rec["status"], "ERROR")
+        out_pdf = Path(rec["output_path"])
+        self.assertTrue(out_pdf.exists())
+        self.assertEqual(out_pdf.parent.resolve(), hf.output_dir.resolve())
+        self.assertEqual(out_pdf.name, "brochure_fixed.pdf")
+        self.assertFalse(drop1.exists())
+        self.assertTrue(Path(rec["archived_path"]).exists())
+
+        # Re-dropping same filename creates _fixed_2.pdf (no overwrite, no _fixed_fixed)
+        drop2 = hf.input_dir / "brochure_fixed.pdf"
+        drop2.write_bytes(self.sample_pdf.read_bytes())
+        rec2 = hf.scan_once(require_stability=False)[0]
+        self.assertEqual(Path(rec2["output_path"]).name, "brochure_fixed_2.pdf")
+
+        # Corrupt PDF goes to Sortie/Erreurs with error report
+        bad_pdf = hf.input_dir / "corrupt.pdf"
+        bad_pdf.write_bytes(b"NOT_A_PDF_FILE")
+        rec_err = hf.scan_once(require_stability=False)[0]
+        self.assertEqual(rec_err["status"], "ERROR")
+        self.assertFalse(bad_pdf.exists())
+        self.assertTrue((hf.errors_dir / "corrupt.pdf").exists())
+        self.assertTrue((hf.errors_dir / "corrupt_erreur.txt").exists())
+
+    def test_hotfolder_api_endpoints_and_default_output_routing(self) -> None:
+        client = server.app.test_client()
+
+        r_st = client.get("/api/hotfolder/status")
+        self.assertEqual(r_st.status_code, 200)
+        st_json = r_st.get_json()
+        self.assertTrue(st_json["enabled"])
+        self.assertEqual(Path(st_json["output_dir"]).resolve(), server.HOTFOLDER.output_dir.resolve())
+
+        r_cfg = client.post(
+            "/api/hotfolder/config",
+            json={"enabled": False, "generate_html_report": True, "action_list_id": "convert_to_cmyk_and_pure_k"},
+        )
+        self.assertEqual(r_cfg.status_code, 200)
+        cfg_json = r_cfg.get_json()
+        self.assertFalse(cfg_json["enabled"])
+        self.assertTrue(cfg_json["config"]["generate_html_report"])
+        self.assertEqual(cfg_json["config"]["action_list_id"], "convert_to_cmyk_and_pure_k")
+
+        # Default /api/run-action-list without explicit output_path writes into Hotfolder Sortie
+        r_fix = client.post(
+            "/api/run-action-list",
+            json={"path": str(self.sample_pdf), "action_list_id": "convert_to_cmyk_and_pure_k"},
+        )
+        self.assertEqual(r_fix.status_code, 200)
+        fixed_out = Path(r_fix.get_json()["output_path"])
+        self.assertTrue(fixed_out.exists())
+        self.assertEqual(fixed_out.parent.resolve(), server.HOTFOLDER.output_dir.resolve())
+
+        r_clr = client.post("/api/hotfolder/clear-history")
+        self.assertEqual(r_clr.status_code, 200)
+        self.assertEqual(client.get("/api/hotfolder/status").get_json()["history"], [])
+
+    def test_semver_comparison_and_update_manager(self) -> None:
+        self.assertEqual(parse_version("v1.2.0"), ((1, 2, 0), False))
+        self.assertEqual(parse_version("1.2.0-beta.1"), ((1, 2, 0), True))
+        self.assertTrue(is_newer_version("1.2.0", "1.1.0"))
+        self.assertTrue(is_newer_version("v1.10.0", "1.2.0"))
+        self.assertTrue(is_newer_version("1.2.0", "1.2.0-beta.1"))
+        self.assertFalse(is_newer_version("v1.1.0", "1.1.0"))
+        self.assertFalse(is_newer_version("1.0.9", "1.1.0"))
+
+        self.assertTrue(is_trusted_github_url("https://github.com/varendrack/pdfguardpro/releases/tag/v1.2.0"))
+        self.assertTrue(is_trusted_github_url("https://objects.githubusercontent.com/github-production-release-asset-123/file.dmg"))
+        self.assertFalse(is_trusted_github_url("http://github.com/varendrack/pdfguardpro/releases/tag/v1.2.0"))
+        self.assertFalse(is_trusted_github_url("https://evil.example.com/PrintGuardPro.dmg"))
+
+        calls = {"count": 0, "opened": []}
+
+        def fake_fetch(url: str, timeout: int = 8):
+            calls["count"] += 1
+            return (
+                200,
+                {
+                    "tag_name": "v1.2.0",
+                    "name": "PrintGuard Pro v1.2.0",
+                    "body": "Nouveautés prépresse",
+                    "html_url": "https://github.com/varendrack/pdfguardpro/releases/tag/v1.2.0",
+                    "published_at": "2026-12-10T10:00:00Z",
+                    "assets": [
+                        {
+                            "name": "PrintGuardPro-1.2.0.dmg",
+                            "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.2.0/PrintGuardPro-1.2.0.dmg",
+                            "size": 123456,
+                        }
+                    ],
+                },
+            )
+
+        def fake_download(url: str, dest: Path, timeout: int = 120) -> Path:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"FAKE_DMG")
+            return dest
+
+        mgr = UpdateManager(
+            current_version="1.1.0",
+            github_repo="varendrack/pdfguardpro",
+            cache_path=self.work / "upd_cache.json",
+            downloads_dir=self.work / "upd_dl",
+            fetch_json_fn=fake_fetch,
+            download_file_fn=fake_download,
+            open_path_fn=lambda p: calls["opened"].append(p) or True,
+        )
+
+        res1 = mgr.check_for_updates(force=False)
+        self.assertTrue(res1["ok"])
+        self.assertTrue(res1["update_available"])
+        self.assertEqual(res1["status"], "update_available")
+        self.assertEqual(res1["latest_version"], "1.2.0")
+        self.assertFalse(res1["from_cache"])
+        self.assertEqual(calls["count"], 1)
+
+        res_cached = mgr.check_for_updates(force=False)
+        self.assertTrue(res_cached["from_cache"])
+        self.assertEqual(calls["count"], 1)
+
+        res_forced = mgr.check_for_updates(force=True)
+        self.assertFalse(res_forced["from_cache"])
+        self.assertEqual(calls["count"], 2)
+
+        dl = mgr.download_and_open_dmg(open_after=True)
+        self.assertTrue(dl["ok"])
+        self.assertTrue(dl["opened"])
+        self.assertTrue(Path(dl["dmg_path"]).exists())
+        self.assertEqual(len(calls["opened"]), 1)
+
+        # Reject untrusted download URL
+        mgr._cache["dmg_download_url"] = "https://evil.example/payload.dmg"
+        with self.assertRaises(ValueError):
+            mgr.download_and_open_dmg(open_after=False)
+
+        # 404 -> no_release
+        mgr_404 = UpdateManager(
+            current_version="1.1.0",
+            github_repo="varendrack/pdfguardpro",
+            fetch_json_fn=lambda u, t=8: (404, {}),
+        )
+        r404 = mgr_404.check_for_updates(force=True)
+        self.assertTrue(r404["ok"])
+        self.assertEqual(r404["status"], "no_release")
+        self.assertFalse(r404["update_available"])
+
+        # Network exception -> error
+        def fail_fetch(u: str, t: int = 8):
+            raise RuntimeError("Network down")
+
+        mgr_err = UpdateManager(
+            current_version="1.1.0",
+            github_repo="varendrack/pdfguardpro",
+            fetch_json_fn=fail_fetch,
+        )
+        rerr = mgr_err.check_for_updates(force=True)
+        self.assertFalse(rerr["ok"])
+        self.assertEqual(rerr["status"], "error")
+
+    def test_update_api_endpoints(self) -> None:
+        client = server.app.test_client()
+        r_health = client.get("/api/health").get_json()
+        self.assertEqual(r_health["version"], "1.2.1")
+        self.assertEqual(r_health["github_repo"], "varendrack/pdfguardpro")
+
+        # Mock update available in server.UPDATER
+        server.UPDATER = UpdateManager(
+            current_version="1.1.0",
+            github_repo="varendrack/pdfguardpro",
+            cache_path=self.work / "srv_upd_cache.json",
+            downloads_dir=self.work / "srv_upd_dl",
+            fetch_json_fn=lambda u, t=8: (
+                200,
+                {
+                    "tag_name": "v1.3.0",
+                    "name": "v1.3.0",
+                    "body": "Améliorations",
+                    "html_url": "https://github.com/varendrack/pdfguardpro/releases/tag/v1.3.0",
+                    "assets": [
+                        {
+                            "name": "PrintGuardPro-1.3.0.dmg",
+                            "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.3.0/PrintGuardPro-1.3.0.dmg",
+                        }
+                    ],
+                },
+            ),
+            download_file_fn=lambda u, dest, t=120: dest.parent.mkdir(parents=True, exist_ok=True) or dest.write_bytes(b"DMG") and dest,
+            open_path_fn=lambda p: True,
+        )
+
+        r_chk = client.get("/api/update/check?force=1")
+        self.assertEqual(r_chk.status_code, 200)
+        self.assertTrue(r_chk.get_json()["update_available"])
+
+        r_dl = client.post("/api/update/download", json={"open_after": False})
+        self.assertEqual(r_dl.status_code, 200)
+        self.assertTrue(Path(r_dl.get_json()["dmg_path"]).exists())
+
+        # Locked state blocks update endpoints with 401
+        server.AUTH.lock()
+        self.assertEqual(client.get("/api/update/check").status_code, 401)
+        self.assertEqual(client.post("/api/update/download", json={}).status_code, 401)
+
+        # Verify set_pin.command has a clean shebang
+        first_line = (ROOT / "set_pin.command").read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, "#!/bin/zsh")
+
+    def test_prepare_fogra51_coated_fixes_colors_bleed_and_output_intent(self) -> None:
+        steps = BUILTIN_ACTION_LISTS["prepare_fogra51_coated"]["steps"]
+        fixed_path = self.work / "flyer_fogra51.pdf"
+        res = run_action_list(self.sample_pdf, steps=steps, output_path=fixed_path)
+        self.assertTrue(fixed_path.exists())
+        self.assertEqual(res["steps_executed"], len(steps))
+
+        post = analyze_pdf(fixed_path, BUILTIN_PROFILES["pdfx_4"])
+        self.assertTrue(post["document"]["has_output_intent"])
+        self.assertEqual(post["document"]["output_intent"], "FOGRA51")
+        codes_after = {i["code"] for i in post["issues"]}
+        self.assertNotIn("MISSING_OUTPUT_INTENT", codes_after)
+        self.assertNotIn("MISSING_TRIMBOX", codes_after)
+        self.assertNotIn("INSUFFICIENT_BLEEDBOX", codes_after)
+        self.assertNotIn("RGB_IMAGE", codes_after)
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes_after)
+        self.assertLessEqual(post["pages"][0]["tac"]["max_tac_percent"], 300.5)
+
+    def test_prepare_fogra52_uncoated_produces_distinct_separation_and_caps_tac(self) -> None:
+        # Build a PDF with rich CMYK (>330% TAC) + RGB artwork
+        src = self.work / "mix_fogra52.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=420, height=595)
+        cmyk_dense = Image.new("CMYK", (120, 120), (240, 230, 220, 230))
+        buf_c = io.BytesIO()
+        cmyk_dense.save(buf_c, format="JPEG", quality=95)
+        p.insert_image(fitz.Rect(20, 20, 160, 160), stream=buf_c.getvalue())
+        rgb_img = Image.new("RGB", (120, 120), (30, 90, 200))
+        buf_r = io.BytesIO()
+        rgb_img.save(buf_r, format="JPEG", quality=95)
+        p.insert_image(fitz.Rect(180, 20, 320, 160), stream=buf_r.getvalue())
+        p.insert_text((20, 220), "Texte offset non couché", fontsize=12, color=(0.05, 0.25, 0.75))
+        doc.save(str(src))
+        doc.close()
+
+        out_51 = self.work / "out_51.pdf"
+        out_52 = self.work / "out_52.pdf"
+        run_action_list(src, steps=BUILTIN_ACTION_LISTS["prepare_fogra51_coated"]["steps"], output_path=out_51)
+        run_action_list(src, steps=BUILTIN_ACTION_LISTS["prepare_fogra52_uncoated"]["steps"], output_path=out_52)
+
+        post52 = analyze_pdf(out_52, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertTrue(post52["document"]["has_output_intent"])
+        self.assertEqual(post52["document"]["output_intent"], "FOGRA52")
+        self.assertLessEqual(post52["pages"][0]["tac"]["max_tac_percent"], 300.5)
+        codes52 = {i["code"] for i in post52["issues"]}
+        self.assertNotIn("RGB_IMAGE", codes52)
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes52)
+
+        # Verify FOGRA51 vs FOGRA52 produce different CMYK pixel values for the same RGB blue
+        c51 = color_profiles.rgb_tuple_to_cmyk(30 / 255.0, 90 / 255.0, 200 / 255.0, profile_id="FOGRA51")
+        c52 = color_profiles.rgb_tuple_to_cmyk(30 / 255.0, 90 / 255.0, 200 / 255.0, profile_id="FOGRA52")
+        self.assertNotEqual(c51, c52)
+
+    def test_convert_to_icc_profile_fallback_without_icc_files(self) -> None:
+        out_fb = self.work / "fallback_52.pdf"
+        with patch.object(color_profiles, "find_icc_profile_path", return_value=None):
+            color_profiles._cached_icc_rgb_tuple.cache_clear()
+            with color_profiles._TRANSFORM_LOCK:
+                color_profiles._RGB_TO_CMYK_TRANSFORMS.clear()
+            res = run_action_list(
+                self.sample_pdf,
+                steps=[
+                    {"action": "convert_to_icc_profile", "params": {"profile": "FOGRA52", "convert_rgb": True, "convert_cmyk_images": True, "embed_output_intent": True}},
+                ],
+                output_path=out_fb,
+            )
+            self.assertEqual(res["steps_executed"], 1)
+            self.assertIn("GCR calibré", res["logs"][0]["message"])
+
+        post = analyze_pdf(out_fb, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertTrue(post["document"]["has_output_intent"])
+        self.assertEqual(post["document"]["output_intent"], "FOGRA52")
+        codes = {i["code"] for i in post["issues"]}
+        self.assertNotIn("RGB_IMAGE", codes)
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes)
+
+    def test_acrobat_sync_fix_fogra51_and_fogra52(self) -> None:
+        client = server.app.test_client()
+        orig_hotfolder_out = server.HOTFOLDER.output_dir
+        try:
+            server.HOTFOLDER.output_dir = self.work / "hf_out"
+            for action, expected_oi in (("fix_fogra51", "FOGRA51"), ("fix_fogra52", "FOGRA52")):
+                r = client.post(
+                    "/api/acrobat/sync",
+                    json={"path": str(self.sample_pdf), "action": action, "open_in_acrobat": False},
+                )
+                self.assertEqual(r.status_code, 200)
+                data = r.get_json()
+                self.assertTrue(data["ok"])
+                fixed = Path(data["fixed_path"])
+                self.assertTrue(fixed.exists())
+                post = analyze_pdf(fixed, BUILTIN_PROFILES["pdfx_4"])
+                self.assertEqual(post["document"]["output_intent"], expected_oi)
+        finally:
+            server.HOTFOLDER.output_dir = orig_hotfolder_out
+
+    def _render_overprint_cmyk_sep(self, page: fitz.Page, dpi: int = 144) -> np.ndarray:
+        """Render `page` with MuPDF separation simulation (overprint enabled)."""
+        scale = dpi / 72.0
+        w = max(1, int(round(page.rect.width * scale)))
+        h = max(1, int(round(page.rect.height * scale)))
+        mat = pymupdf.mupdf.FzMatrix(scale, 0, 0, scale, 0, 0)
+        seps = pymupdf.mupdf.fz_new_separations(1)
+        cmyk_cs = pymupdf.mupdf.fz_device_cmyk()
+        pix = pymupdf.mupdf.fz_new_pixmap(cmyk_cs, w, h, seps, 0)
+        pymupdf.mupdf.fz_clear_pixmap_with_value(pix, 0)
+        dev = pymupdf.mupdf.fz_new_draw_device(pymupdf.mupdf.FzMatrix(), pix)
+        pymupdf.mupdf.fz_run_page(page.this, dev, mat, pymupdf.mupdf.FzCookie())
+        pymupdf.mupdf.fz_close_device(dev)
+        p_wrap = fitz.Pixmap(pix)
+        return np.frombuffer(p_wrap.samples, dtype=np.uint8).reshape(p_wrap.h, p_wrap.w, p_wrap.n)
+
+    def test_black_overprint_indesign_style_and_separation_check(self) -> None:
+        # Build an InDesign-style PDF with:
+        # - multiple /Contents streams
+        # - /GS0 (/OP false /op false /OPM 1) placed AFTER color operator
+        # - colored background 0.6 0 0.2 0 k
+        # - rich black text + 100% K rectangle/text over the colored background
+        # - white block 0 0 0 0 k over the colored background (must stay knockout!)
+        # - black stroke 0 0 0 1 K
+        src_pdf = self.work / "indesign_overprint.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        gs_xref = doc.get_new_xref()
+        doc.update_object(gs_xref, "<< /Type /ExtGState /OP false /op false /OPM 1 >>")
+        res_x = int(doc.xref_get_key(page.xref, "Resources")[1].split()[0])
+        doc.xref_set_key(res_x, "ExtGState/GS0", f"{gs_xref} 0 R")
+
+        font_xref = doc.get_new_xref()
+        doc.update_object(font_xref, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        doc.xref_set_key(res_x, "Font/F0", f"{font_xref} 0 R")
+
+        c1 = doc.get_new_xref()
+        doc.update_object(c1, "<<>>")
+        doc.update_stream(
+            c1,
+            (
+                "0.6 0 0.2 0 k\n"
+                "40 40 320 320 re f\n"
+                "0.76 0.89 0.9 1 k\n"
+                "/GS0 gs\n"
+                "BT /F0 16 Tf 60 280 Td (Noir quadri sur fond) Tj ET\n"
+            ).encode("latin1"),
+        )
+        c2 = doc.get_new_xref()
+        doc.update_object(c2, "<<>>")
+        doc.update_stream(
+            c2,
+            (
+                "0 0 0 1 k\n"
+                "80 120 80 80 re f\n"
+                "0 0 0 0 k\n"
+                "220 120 80 80 re f\n"
+                "0 0 0 1 K 2 w 60 60 m 340 60 l S\n"
+            ).encode("latin1"),
+        )
+        doc.xref_set_key(page.xref, "Contents", f"[{c1} 0 R {c2} 0 R]")
+        doc.save(str(src_pdf))
+        doc.close()
+
+        # 1. Verify preflight detects BLACK_TEXT_KNOCKOUT on a 100% K knockout version
+        ko_100k = self.work / "ko_100k.pdf"
+        run_action_list(
+            src_pdf,
+            steps=[{"action": "enforce_black_text", "params": {"threshold": 0.15, "overprint_black": False}}],
+            output_path=ko_100k,
+        )
+        pre_ko = analyze_pdf(ko_100k, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertIn("BLACK_TEXT_KNOCKOUT", {i["code"] for i in pre_ko["issues"]})
+
+        # 2. Standalone overprint_black fixes knockout -> PASSED & real separation check
+        fixed_op = self.work / "fixed_overprint_only.pdf"
+        run_action_list(
+            ko_100k,
+            steps=[{"action": "overprint_black", "params": {"overprint_fill": True, "overprint_stroke": True}}],
+            output_path=fixed_op,
+        )
+        post_op = analyze_pdf(fixed_op, BUILTIN_PROFILES["offset_cmyk_300"])
+        codes_op = {i["code"] for i in post_op["issues"]}
+        self.assertNotIn("BLACK_TEXT_KNOCKOUT", codes_op)
+        self.assertNotIn("WHITE_OVERPRINT", codes_op)
+        self.assertTrue(post_op["pages"][0]["resources"]["has_overprint"])
+        self.assertFalse(post_op["pages"][0]["resources"]["white_overprint_suspected"])
+
+        # 3. Full prepare_offset_print (adds bleed -> Form XObject + converts rich black -> 100% K + overprint)
+        fixed_full = self.work / "fixed_full_offset.pdf"
+        run_action_list(
+            src_pdf,
+            steps=BUILTIN_ACTION_LISTS["prepare_offset_print"]["steps"],
+            output_path=fixed_full,
+        )
+        post_full = analyze_pdf(fixed_full, BUILTIN_PROFILES["offset_cmyk_300"])
+        codes_full = {i["code"] for i in post_full["issues"]}
+        self.assertNotIn("BLACK_TEXT_KNOCKOUT", codes_full)
+        self.assertNotIn("WHITE_OVERPRINT", codes_full)
+        self.assertNotIn("DARK_RGB_OR_RICH_BLACK_TEXT", codes_full)
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes_full)
+        self.assertNotIn("INSUFFICIENT_BLEEDBOX", codes_full)
+        self.assertNotIn("EXCESSIVE_TAC", codes_full)
+        self.assertTrue(post_full["pages"][0]["resources"]["has_overprint"])
+        self.assertFalse(post_full["pages"][0]["resources"]["white_overprint_suspected"])
+
+        # Real RIP separation render check on fixed_op (exact coordinates 400x400 @ 72 DPI)
+        d_sep = fitz.open(str(fixed_op))
+        arr = self._render_overprint_cmyk_sep(d_sep[0], dpi=72)
+        d_sep.close()
+        # Note: PDF y=0 is bottom; MuPDF image y=0 is top.
+        # Background 0.6 0 0.2 0 k at (50, 50) top-left -> y_pdf=350 -> C≈153, Y≈51
+        bg_px = arr[50, 50]
+        self.assertGreater(int(bg_px[0]), 120)
+        self.assertGreater(int(bg_px[2]), 35)
+        self.assertEqual(int(bg_px[3]), 0)
+        # 100% K rect at PDF x=80..160, y=120..200 -> image y=200..280, x=80..160 -> center (240, 120)
+        blk_px = arr[240, 120]
+        self.assertGreater(int(blk_px[0]), 120, f"Cyan knocked out under overprint black: {blk_px}")
+        self.assertGreater(int(blk_px[2]), 35, f"Yellow knocked out under overprint black: {blk_px}")
+        self.assertGreater(int(blk_px[3]), 200)
+        # White rect at PDF x=220..300, y=120..200 -> center (240, 260) must remain KNOCKOUT
+        wht_px = arr[240, 260]
+        self.assertEqual(wht_px[:4].tolist(), [0, 0, 0, 0])
+
+        # Also check prepare_offset_print output has overprint pixels (C>120, Y>35, K>200) in text/rect area
+        d_full = fitz.open(str(fixed_full))
+        arr_full = self._render_overprint_cmyk_sep(d_full[0], dpi=144)
+        d_full.close()
+        overprint_pixels = np.count_nonzero(
+            (arr_full[:, :, 0] > 120) & (arr_full[:, :, 2] > 35) & (arr_full[:, :, 3] > 200)
+        )
+        self.assertGreater(overprint_pixels, 100)
+
+    def test_overprint_black_idempotent_and_preserves_spot_overprint(self) -> None:
+        src = self.work / "spot_and_black.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=300, height=300)
+        gs_spot = doc.get_new_xref()
+        doc.update_object(gs_spot, "<< /Type /ExtGState /OP true /op true /OPM 1 >>")
+        res_x = int(doc.xref_get_key(page.xref, "Resources")[1].split()[0])
+        doc.xref_set_key(res_x, "ExtGState/GS_SPOT", f"{gs_spot} 0 R")
+        cs_xref = doc.get_new_xref()
+        doc.update_object(cs_xref, "[ /Separation /Varnish /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >> ]")
+        doc.xref_set_key(res_x, "ColorSpace/CS_VARNISH", f"{cs_xref} 0 R")
+
+        c_xref = doc.get_new_xref()
+        doc.update_object(c_xref, "<<>>")
+        doc.update_stream(
+            c_xref,
+            (
+                "/GS_SPOT gs\n"
+                "/CS_VARNISH cs 1 scn\n"
+                "10 10 100 100 re f\n"
+                "0 0 0 1 k\n"
+                "20 20 50 50 re f\n"
+            ).encode("latin1"),
+        )
+        doc.xref_set_key(page.xref, "Contents", f"{c_xref} 0 R")
+        doc.save(str(src))
+        doc.close()
+
+        pass1 = self.work / "pass1.pdf"
+        pass2 = self.work / "pass2.pdf"
+        res1 = run_action_list(src, steps=[{"action": "overprint_black", "params": {}}], output_path=pass1)
+        res2 = run_action_list(pass1, steps=[{"action": "overprint_black", "params": {}}], output_path=pass2)
+
+        self.assertIn("0 opérateur(s)", res2["logs"][0]["message"])
+        d1 = fitz.open(str(pass1))
+        s1 = d1[0].read_contents().decode("latin1")
+        d1.close()
+        d2 = fitz.open(str(pass2))
+        s2 = d2[0].read_contents().decode("latin1")
+        d2.close()
+        self.assertEqual(s1, s2)
+        self.assertIn("/GS_SPOT gs", s1)
+        self.assertNotIn("/PG_OP00 gs", s1)
+
+    def test_add_crop_marks_registration_and_bleed_combo(self) -> None:
+        from engine.pdf_analyzer import MM_TO_PT, page_display_matrix
+
+        # 1. Business-card PDF with no margins (MediaBox == TrimBox = 240 x 156 pt)
+        card_pdf = self.work / "card_no_margin.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=240, height=156)
+        p.draw_rect(fitz.Rect(0, 0, 240, 156), fill=(0.2, 0.5, 0.8))
+        doc.save(str(card_pdf))
+        doc.close()
+
+        fixed_card = self.work / "card_bleed_and_marks.pdf"
+        res = run_action_list(
+            card_pdf,
+            steps=BUILTIN_ACTION_LISTS["add_bleed_and_crop_marks"]["steps"],
+            output_path=fixed_card,
+        )
+        self.assertEqual(res["steps_executed"], 2)
+
+        d_out = fitz.open(str(fixed_card))
+        p_out = d_out[0]
+        trim_disp = p_out.trimbox * page_display_matrix(p_out)
+        bleed_disp = p_out.bleedbox * page_display_matrix(p_out)
+        self.assertAlmostEqual(trim_disp.width, 240.0, delta=0.2)
+        self.assertAlmostEqual(trim_disp.height, 156.0, delta=0.2)
+        self.assertGreater(p_out.rect.width, bleed_disp.width + 10.0)
+        self.assertGreater(p_out.rect.height, bleed_disp.height + 10.0)
+
+        # Verify 8 crop mark lines strictly outside BleedBox with 0.25 pt stroke
+        drawings = p_out.get_drawings()
+        crop_strokes = [
+            d for d in drawings
+            if d.get("type") == "s"
+            and d.get("width") is not None
+            and abs(float(d["width"]) - 0.25) < 0.02
+            and not fitz.Rect(d["rect"]).intersects(bleed_disp)
+        ]
+        self.assertEqual(len(crop_strokes), 8)
+
+        # Verify /Separation /All registration colorspace exists in PDF xrefs
+        has_reg_sep = any(
+            "/Separation /All" in d_out.xref_object(x, compressed=False)
+            for x in range(1, d_out.xref_length())
+        )
+        self.assertTrue(has_reg_sep)
+        d_out.close()
+
+        post = analyze_pdf(fixed_card, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertGreaterEqual(post["pages"][0]["bleed_margins_mm"]["left"], 2.9)
+        codes = {i["code"] for i in post["issues"]}
+        self.assertNotIn("HAIRLINE_STROKE", codes)
+        self.assertNotIn("EXCESSIVE_TAC", codes)
+        self.assertNotIn("SPOT_COLORS_FORBIDDEN", codes)
+
+        # 2. Rotated 90 deg page with sufficient existing margins -> no MediaBox rebuild, exact corner marks
+        rot_pdf = self.work / "rot90_margins.pdf"
+        doc_r = fitz.open()
+        pr = doc_r.new_page(width=400, height=500)
+        pr.set_trimbox(fitz.Rect(40, 40, 360, 460))
+        pr.set_rotation(90)
+        doc_r.save(str(rot_pdf))
+        doc_r.close()
+
+        fixed_rot = self.work / "rot90_marks.pdf"
+        run_action_list(
+            rot_pdf,
+            steps=[{
+                "action": "add_crop_marks",
+                "params": {"offset_mm": 3.0, "length_mm": 5.0, "stroke_pt": 0.25, "margin_mm": 2.0, "registration_color": False},
+            }],
+            output_path=fixed_rot,
+        )
+        dr = fitz.open(str(fixed_rot))
+        pr_out = dr[0]
+        self.assertAlmostEqual(pr_out.rect.width, 500.0, delta=0.1)
+        self.assertAlmostEqual(pr_out.rect.height, 400.0, delta=0.1)
+        t_disp = pr_out.trimbox * page_display_matrix(pr_out)
+        off_pt = 3.0 * MM_TO_PT
+        len_pt = 5.0 * MM_TO_PT
+        marks = [
+            d for d in pr_out.get_drawings()
+            if d.get("type") == "s" and d.get("width") is not None and abs(float(d["width"]) - 0.25) < 0.02
+        ]
+        self.assertEqual(len(marks), 8)
+        # Top-left horizontal mark should end at t_disp.x0 - off_pt and start at t_disp.x0 - off_pt - len_pt
+        tl_horiz = [
+            m for m in marks
+            if abs(m["rect"].y0 - t_disp.y0) < 0.5 and abs(m["rect"].x1 - (t_disp.x0 - off_pt)) < 0.5
+        ]
+        self.assertEqual(len(tl_horiz), 1)
+        self.assertAlmostEqual(tl_horiz[0]["rect"].x0, t_disp.x0 - off_pt - len_pt, delta=0.5)
+        dr.close()
+
+    def test_standalone_pin_setup_fallback_and_api_endpoints(self) -> None:
+        client = server.app.test_client()
+
+        # 1. Fallback PIN config path allows unlocking if primary path is absent
+        primary_pin = self.work / "primary_pin.json"
+        fallback_pin = self.work / "fallback_pin.json"
+        act_path = self.work / "standalone_act.json"
+        save_pin_config(fallback_pin, "654321")
+        mgr_fb = PinAuthManager(
+            primary_pin,
+            act_path,
+            machine_uuid_fn=lambda: "MAC-STANDALONE-1",
+            fallback_pin_config_paths=[fallback_pin],
+        )
+        self.assertTrue(mgr_fb.is_pin_configured())
+        self.assertFalse(mgr_fb.is_activated())
+        res_ok = mgr_fb.unlock("654321")
+        self.assertTrue(res_ok["ok"])
+        self.assertTrue(mgr_fb.is_activated())
+
+        # 2. setup_initial_pin works once on unconfigured manager, rejects invalid lengths, and refuses overwrite (403)
+        fresh_pin = self.work / "fresh_pin.json"
+        fresh_act = self.work / "fresh_act.json"
+        server.AUTH = PinAuthManager(fresh_pin, fresh_act, machine_uuid_fn=lambda: "MAC-STANDALONE-2")
+
+        r_short = client.post("/api/auth/setup-pin", json={"pin": "12"})
+        self.assertEqual(r_short.status_code, 400)
+        self.assertFalse(server.AUTH.is_pin_configured())
+
+        r_setup = client.post("/api/auth/setup-pin", json={"pin": "987654"})
+        self.assertEqual(r_setup.status_code, 200)
+        self.assertTrue(r_setup.get_json()["ok"])
+        self.assertTrue(r_setup.get_json()["activated"])
+        self.assertTrue(fresh_pin.exists())
+        self.assertTrue(fresh_act.exists())
+
+        r_repeat = client.post("/api/auth/setup-pin", json={"pin": "111111"})
+        self.assertEqual(r_repeat.status_code, 403)
+
+        # 3. /api/health reports standalone + viewer fields
+        with patch.object(server, "IS_STANDALONE", True), patch.object(server, "is_acrobat_installed", return_value=False):
+            r_health = client.get("/api/health").get_json()
+            self.assertTrue(r_health["standalone"])
+            self.assertFalse(r_health["acrobat_installed"])
+            self.assertEqual(r_health["external_viewer_name"], "Aperçu")
+
+        # 4. /api/open-local-pdf & /api/reveal-in-finder
+        r_open = client.post("/api/open-local-pdf", json={"path": str(self.sample_pdf)})
+        self.assertEqual(r_open.status_code, 200)
+        self.assertEqual(r_open.get_json()["path"], str(self.sample_pdf))
+        st = client.get("/api/state").get_json()
+        self.assertEqual(st["active_pdf"], str(self.sample_pdf))
+
+        bad_txt = self.work / "not_a_pdf.txt"
+        bad_txt.write_text("hello", encoding="utf-8")
+        self.assertEqual(client.post("/api/open-local-pdf", json={"path": str(bad_txt)}).status_code, 400)
+
+        with patch.object(server.subprocess, "Popen") as mock_popen:
+            r_rev = client.post("/api/reveal-in-finder", json={"path": str(self.sample_pdf)})
+            self.assertEqual(r_rev.status_code, 200)
+            mock_popen.assert_called_once_with(["open", "-R", str(self.sample_pdf)])
+
+    def test_open_pdf_external_preview_fallback(self) -> None:
+        with patch.object(server, "_find_acrobat_app", return_value=None), patch.object(
+            server.subprocess, "Popen"
+        ) as mock_popen:
+            res = server.open_pdf_external(self.sample_pdf, prefer_acrobat=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["viewer"], "Aperçu")
+            mock_popen.assert_called_once_with(["open", "-a", "Preview", str(self.sample_pdf)])
+
+    def test_updater_prefers_standalone_dmg_when_enabled(self) -> None:
+        release_payload = (
+            200,
+            {
+                "tag_name": "v1.3.0",
+                "name": "v1.3.0",
+                "body": "Release notes",
+                "html_url": "https://github.com/varendrack/pdfguardpro/releases/tag/v1.3.0",
+                "assets": [
+                    {
+                        "name": "PrintGuardPro-1.3.0.dmg",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.3.0/PrintGuardPro-1.3.0.dmg",
+                    },
+                    {
+                        "name": "PrintGuardPro-1.3.0-Standalone.dmg",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.3.0/PrintGuardPro-1.3.0-Standalone.dmg",
+                    },
+                ],
+            },
+        )
+        upd_acro = UpdateManager(
+            current_version="1.2.1",
+            github_repo="varendrack/pdfguardpro",
+            prefer_standalone=False,
+            fetch_json_fn=lambda u, t=8: release_payload,
+        )
+        upd_std = UpdateManager(
+            current_version="1.2.1",
+            github_repo="varendrack/pdfguardpro",
+            prefer_standalone=True,
+            fetch_json_fn=lambda u, t=8: release_payload,
+        )
+        self.assertEqual(upd_acro.check_for_updates(force=True)["dmg_name"], "PrintGuardPro-1.3.0.dmg")
+        self.assertEqual(upd_std.check_for_updates(force=True)["dmg_name"], "PrintGuardPro-1.3.0-Standalone.dmg")
+
+    def test_hotfolder_file_lock_prevents_concurrent_watchers(self) -> None:
+        hf_root = self.work / "shared_hf"
+        hf1 = HotfolderManager(
+            root_dir=hf_root,
+            profiles_dir=self.work / "p1",
+            actions_dir=self.work / "a1",
+            desktop_dir=self.work / "d1",
+            notify_fn=lambda *args: None,
+        )
+        hf2 = HotfolderManager(
+            root_dir=hf_root,
+            profiles_dir=self.work / "p1",
+            actions_dir=self.work / "a1",
+            desktop_dir=self.work / "d1",
+            notify_fn=lambda *args: None,
+        )
+        try:
+            hf1.start()
+            hf2.start()
+            self.assertTrue(hf1.is_running())
+            self.assertTrue(hf2._external_watcher)
+            st2 = hf2.get_status()
+            self.assertTrue(st2["running"])
+            self.assertTrue(st2["external_watcher"])
+        finally:
+            hf2.stop()
+            hf1.stop()
+
+    def test_standalone_icon_generator(self) -> None:
+        from standalone.generate_app_icon import generate_app_icon_png, generate_ico
+
+        out_png = self.work / "AppIcon.png"
+        generate_app_icon_png(out_png)
+        self.assertTrue(out_png.exists())
+        with Image.open(out_png) as im:
+            self.assertEqual(im.size, (1024, 1024))
+
+        out_ico = self.work / "AppIcon.ico"
+        generate_ico(out_ico)
+        self.assertTrue(out_ico.exists())
+        with Image.open(out_ico) as ico:
+            self.assertEqual(ico.format, "ICO")
+
+    def test_windows_platform_utils_and_server_fallbacks(self) -> None:
+        from engine import platform_utils
+
+        with patch.object(platform_utils.sys, "platform", "win32"), patch.dict(
+            platform_utils.os.environ,
+            {"LOCALAPPDATA": "/tmp/win_localappdata"},
+            clear=False,
+        ):
+            data_dir = platform_utils.get_data_dir()
+            self.assertEqual(str(data_dir).replace("\\", "/"), "/tmp/win_localappdata/PrintGuardPro")
+
+            resolved = platform_utils.resolve_pdf_path("/C/Users/studio/Desktop/flyer.pdf")
+            self.assertEqual(str(resolved).replace("\\", "/"), "C:/Users/studio/Desktop/flyer.pdf")
+
+            self.assertEqual(platform_utils.get_external_viewer_name(False), "Lecteur PDF Windows")
+            self.assertEqual(platform_utils.get_file_manager_name(), "Explorateur Windows")
+
+            fake_popen_calls = []
+
+            def fake_popen(cmd, **kwargs):
+                fake_popen_calls.append((cmd, kwargs))
+
+            platform_utils.reveal_in_file_manager(self.sample_pdf, popen_fn=fake_popen)
+            self.assertEqual(fake_popen_calls[0][0][0], "explorer")
+            self.assertTrue(fake_popen_calls[0][0][1].startswith("/select,"))
+
+        # Test find_acrobat_app() on Windows with mocked ProgramFiles directory
+        fake_pf = self.work / "ProgramFiles"
+        fake_acro = fake_pf / "Adobe" / "Acrobat DC" / "Acrobat" / "Acrobat.exe"
+        fake_acro.parent.mkdir(parents=True, exist_ok=True)
+        fake_acro.write_bytes(b"MZ")
+        with patch.object(platform_utils.sys, "platform", "win32"), patch.dict(
+            platform_utils.os.environ,
+            {"ProgramFiles": str(fake_pf), "ProgramFiles(x86)": str(self.work / "MissingPF86")},
+            clear=False,
+        ):
+            self.assertEqual(platform_utils.find_acrobat_app(), fake_acro)
+
+        # Test server.open_pdf_external() Windows fallback without Acrobat
+        with patch.object(platform_utils.sys, "platform", "win32"), patch.object(
+            server, "_find_acrobat_app", return_value=None
+        ), patch.object(server, "open_path_in_os", return_value=True) as mock_open:
+            res = server.open_pdf_external(self.sample_pdf, prefer_acrobat=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["viewer"], "Lecteur PDF Windows")
+            mock_open.assert_called_once()
+
+    def test_updater_selects_windows_assets(self) -> None:
+        release_payload = (
+            200,
+            {
+                "tag_name": "v1.4.0",
+                "name": "v1.4.0",
+                "body": "Windows + macOS",
+                "html_url": "https://github.com/varendrack/pdfguardpro/releases/tag/v1.4.0",
+                "assets": [
+                    {
+                        "name": "PrintGuardPro-1.4.0.dmg",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.4.0/PrintGuardPro-1.4.0.dmg",
+                    },
+                    {
+                        "name": "PrintGuardPro-1.4.0-Win64-Portable.zip",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.4.0/PrintGuardPro-1.4.0-Win64-Portable.zip",
+                    },
+                    {
+                        "name": "PrintGuardPro-1.4.0-Win64-Setup.exe",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.4.0/PrintGuardPro-1.4.0-Win64-Setup.exe",
+                    },
+                ],
+            },
+        )
+        upd_win = UpdateManager(
+            current_version="1.2.1",
+            github_repo="varendrack/pdfguardpro",
+            target_platform="windows",
+            fetch_json_fn=lambda u, t=8: release_payload,
+        )
+        info = upd_win.check_for_updates(force=True)
+        self.assertTrue(info["update_available"])
+        self.assertEqual(info["dmg_name"], "PrintGuardPro-1.4.0-Win64-Setup.exe")
+        self.assertEqual(info["asset_name"], "PrintGuardPro-1.4.0-Win64-Setup.exe")
+
+    def test_windows_app_helpers(self) -> None:
+        from standalone import windows_app
+
+        port = windows_app.find_available_port(preferred=47981, fallback_end=47990)
+        self.assertGreaterEqual(port, 1024)
+
+        self.assertEqual(windows_app.extract_cli_pdf_arg(["--flag", str(self.sample_pdf)]), self.sample_pdf.resolve())
+        txt_file = self.work / "note.txt"
+        txt_file.write_text("abc", encoding="utf-8")
+        self.assertIsNone(windows_app.extract_cli_pdf_arg([str(txt_file)]))
+
+        fake_edge = self.work / "msedge.exe"
+        fake_edge.write_bytes(b"MZ")
+        self.assertEqual(windows_app.find_browser_app_exe([self.work / "missing.exe", fake_edge]), fake_edge)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

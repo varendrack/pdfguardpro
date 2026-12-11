@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240" role="img" aria-label="Logo PrintGuard Pro">
+  <defs>
+    <linearGradient id="pg-bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E40AF"/>
+    </linearGradient>
+    <linearGradient id="pg-shine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="pg-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#0B1224" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Fond bouclier arrondi avec repères prépresse -->
+  <g filter="url(#pg-shadow)">
+    <path d="M120 18 L204 46 C208 47.4 210 51 210 55 V116 C210 169 171 206 120 224 C69 206 30 169 30 116 V55 C30 51 32 47.4 36 46 L120 18 Z"
+          fill="url(#pg-bg-grad)"/>
+    <path d="M120 18 L204 46 C208 47.4 210 51 210 55 V116 C210 169 171 206 120 224 C69 206 30 169 30 116 V55 C30 51 32 47.4 36 46 L120 18 Z"
+          fill="url(#pg-shine)"/>
+    <path d="M120 23 L199 49.5 C202 50.5 204 53 204 56 V116 C204 164.5 168 199 120 216.5 C72 199 36 164.5 36 116 V56 C36 53 38 50.5 41 49.5 L120 23 Z"
+          fill="none" stroke="#93C5FD" stroke-opacity="0.45" stroke-width="2"/>
+  </g>
+
+  <!-- Repères de coupe prépresse stylisés -->
+  <g stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="2.5" stroke-linecap="round">
+    <path d="M56 70 V56 H70"/>
+    <path d="M184 70 V56 H170"/>
+    <path d="M56 154 V168 H70"/>
+    <path d="M184 154 V168 H170"/>
+  </g>
+
+  <!-- Monogramme PG net -->
+  <text x="115" y="132" text-anchor="middle"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif"
+        font-size="74" font-weight="800" letter-spacing="-2" fill="#FFFFFF">PG</text>
+
+  <!-- Pastille validation verte (Preflight OK) -->
+  <circle cx="176" cy="148" r="24" fill="#10B981" stroke="#FFFFFF" stroke-width="4"/>
+  <path d="M165 148.5 L173 156.5 L188 140.5" fill="none" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Bande 4 points CMJN prépresse -->
+  <g>
+    <circle cx="93" cy="184" r="7" fill="#00AEEF" stroke="#FFFFFF" stroke-width="1.8"/>
+    <circle cx="111" cy="184" r="7" fill="#EC008C" stroke="#FFFFFF" stroke-width="1.8"/>
+    <circle cx="129" cy="184" r="7" fill="#FFF200" stroke="#FFFFFF" stroke-width="1.8"/>
+    <circle cx="147" cy="184" r="7" fill="#1E293B" stroke="#FFFFFF" stroke-width="1.8"/>
+  </g>
+</svg>

@@ -1,0 +1,1208 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>Guide Utilisateur — PrintGuard Pro v1.2.1</title>
+  <style>
+    :root {
+      --navy: #0b1224;
+      --navy-mid: #111c3a;
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --blue-border: #bfdbfe;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --ink: #0f172a;
+      --ink-2: #334155;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --surface: #f8fafc;
+    }
+
+    @page {
+      size: A4;
+      margin: 18mm 16mm 18mm 16mm;
+    }
+
+    @page :first {
+      margin: 0;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: var(--ink);
+      font-size: 9.6pt;
+      line-height: 1.5;
+      background: #ffffff;
+    }
+
+    /* ================= COUVERTURE PLEINE PAGE ================= */
+    .cover {
+      position: relative;
+      width: 210mm;
+      height: 297mm;
+      padding: 20mm 20mm 18mm 20mm;
+      background: linear-gradient(150deg, #0b1224 0%, #111c3a 55%, #1d4ed8 100%);
+      color: #ffffff;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+      page-break-after: always;
+      break-after: page;
+    }
+
+    /* Halo subtil en arrière-plan */
+    .cover-glow {
+      position: absolute;
+      top: -60mm;
+      right: -45mm;
+      width: 170mm;
+      height: 170mm;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(59, 130, 246, 0.28) 0%, rgba(59, 130, 246, 0) 70%);
+      pointer-events: none;
+    }
+
+    /* Repères de coupe prépresse aux 4 coins */
+    .crop-mark {
+      position: absolute;
+      width: 11mm;
+      height: 11mm;
+      border-color: rgba(255, 255, 255, 0.35);
+      border-style: solid;
+      border-width: 0;
+      pointer-events: none;
+    }
+    .crop-tl { top: 9mm; left: 9mm; border-top-width: 0.45mm; border-left-width: 0.45mm; }
+    .crop-tr { top: 9mm; right: 9mm; border-top-width: 0.45mm; border-right-width: 0.45mm; }
+    .crop-bl { bottom: 9mm; left: 9mm; border-bottom-width: 0.45mm; border-left-width: 0.45mm; }
+    .crop-br { bottom: 9mm; right: 9mm; border-bottom-width: 0.45mm; border-right-width: 0.45mm; }
+
+    .cover-top {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+      padding-bottom: 5mm;
+    }
+
+    .cover-brand-inline {
+      font-size: 10pt;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #93c5fd;
+    }
+
+    .cover-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.11);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      font-size: 8.5pt;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+
+    .cover-hero {
+      position: relative;
+      z-index: 2;
+      text-align: center;
+      margin: 8mm 0 4mm 0;
+    }
+
+    .cover-logo {
+      width: 44mm;
+      height: 44mm;
+      display: block;
+      margin: 0 auto 7mm auto;
+    }
+
+    .cover-eyebrow {
+      font-size: 9.5pt;
+      font-weight: 700;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: #60a5fa;
+      margin-bottom: 3mm;
+    }
+
+    .cover-title {
+      font-size: 32pt;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.08;
+      margin: 0 0 4mm 0;
+      color: #ffffff;
+    }
+
+    .cover-subtitle {
+      font-size: 11.5pt;
+      line-height: 1.5;
+      color: #cbd5e1;
+      max-width: 145mm;
+      margin: 0 auto;
+      font-weight: 400;
+    }
+
+    .cover-features {
+      position: relative;
+      z-index: 2;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4.5mm;
+      margin: 6mm 0;
+    }
+
+    .cover-card {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 10px;
+      padding: 4.5mm 5mm;
+    }
+
+    .cover-card-kicker {
+      font-size: 8pt;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #6ee7b7;
+      margin-bottom: 1.5mm;
+    }
+
+    .cover-card h3 {
+      margin: 0 0 1.5mm 0;
+      font-size: 10.5pt;
+      font-weight: 700;
+      color: #ffffff;
+    }
+
+    .cover-card p {
+      margin: 0;
+      font-size: 8.6pt;
+      line-height: 1.42;
+      color: #cbd5e1;
+    }
+
+    .cover-footer {
+      position: relative;
+      z-index: 2;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+      padding-top: 4.5mm;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 8.5pt;
+      color: #cbd5e1;
+    }
+
+    .cmyk-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .cmyk-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.7);
+      display: inline-block;
+    }
+    .c-cyan { background: #00aeef; }
+    .c-mag { background: #ec008c; }
+    .c-yel { background: #fff200; }
+    .c-key { background: #1e293b; }
+
+    /* ================= PAGES INTÉRIEURES ================= */
+    .page-break {
+      page-break-before: always;
+      break-before: page;
+    }
+
+    h1.doc-section {
+      font-size: 15.5pt;
+      font-weight: 800;
+      color: var(--navy);
+      margin: 0 0 4mm 0;
+      padding-bottom: 2.2mm;
+      border-bottom: 2px solid var(--blue);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      height: 24px;
+      padding: 0 6px;
+      border-radius: 6px;
+      background: var(--blue);
+      color: #ffffff;
+      font-size: 10pt;
+      font-weight: 700;
+    }
+
+    h2 {
+      font-size: 11.5pt;
+      font-weight: 700;
+      color: var(--navy-mid);
+      margin: 5.5mm 0 2.5mm 0;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    h3 {
+      font-size: 10pt;
+      font-weight: 700;
+      color: var(--ink);
+      margin: 4mm 0 1.8mm 0;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    p {
+      margin: 0 0 2.8mm 0;
+      color: var(--ink-2);
+    }
+
+    ul, ol {
+      margin: 0 0 3.2mm 0;
+      padding-left: 5.2mm;
+      color: var(--ink-2);
+    }
+
+    li {
+      margin-bottom: 1.3mm;
+    }
+
+    code {
+      font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+      font-size: 8.4pt;
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      border-radius: 4px;
+      padding: 0.6px 4px;
+      color: #0f172a;
+      word-break: break-word;
+    }
+
+    kbd {
+      font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+      font-size: 8.2pt;
+      font-weight: 700;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-bottom-width: 2px;
+      border-radius: 4px;
+      padding: 1px 5px;
+      color: #0f172a;
+      box-shadow: 0 1px 0 rgba(15, 23, 42, 0.08);
+    }
+
+    /* SOMMAIRE */
+    .toc-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 2.5mm 6mm;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 4.5mm 5.5mm;
+      margin-bottom: 5mm;
+      break-inside: avoid;
+    }
+
+    .toc-item {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      font-size: 9.2pt;
+      font-weight: 600;
+      color: var(--ink);
+      padding: 1.4mm 0;
+      border-bottom: 1px dashed #e2e8f0;
+    }
+
+    .toc-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 19px;
+      height: 19px;
+      border-radius: 5px;
+      background: var(--blue-soft);
+      color: var(--blue);
+      font-size: 8pt;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .toc-sub {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      padding-left: 26px;
+      font-size: 8.2pt;
+      color: var(--muted);
+      margin-top: -1mm;
+      margin-bottom: 1mm;
+    }
+
+    /* CALLOUTS */
+    .callout {
+      border-radius: 8px;
+      padding: 3.5mm 4.5mm;
+      margin: 3.5mm 0 4.5mm 0;
+      border-left: 3.5px solid var(--blue);
+      background: var(--blue-soft);
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .callout.green {
+      border-left-color: var(--green);
+      background: var(--green-soft);
+    }
+    .callout.amber {
+      border-left-color: var(--amber);
+      background: var(--amber-soft);
+    }
+    .callout-title {
+      font-weight: 700;
+      font-size: 9.4pt;
+      color: var(--ink);
+      margin-bottom: 1.5mm;
+    }
+    .callout p:last-child, .callout ul:last-child {
+      margin-bottom: 0;
+    }
+
+    /* CARTES D'ÉTAPES */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 3.5mm;
+      margin: 3mm 0 4mm 0;
+    }
+
+    .step-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 3.5mm 4mm;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .step-card-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 2mm;
+    }
+
+    .step-badge {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: var(--blue);
+      color: #ffffff;
+      font-size: 9pt;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .step-card-title {
+      font-weight: 700;
+      font-size: 9.6pt;
+      color: var(--navy);
+    }
+
+    .step-card p, .step-card ul {
+      font-size: 8.8pt;
+      margin-bottom: 1.5mm;
+    }
+    .step-card p:last-child, .step-card ul:last-child {
+      margin-bottom: 0;
+    }
+
+    /* TABLEAUX */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 3mm 0 4.5mm 0;
+      font-size: 8.5pt;
+    }
+
+    thead {
+      display: table-header-group;
+    }
+
+    tr {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    th {
+      background: var(--navy-mid);
+      color: #ffffff;
+      text-align: left;
+      font-weight: 700;
+      padding: 2.3mm 2.6mm;
+      border: 1px solid var(--navy-mid);
+      font-size: 8.3pt;
+    }
+
+    td {
+      padding: 2.1mm 2.6mm;
+      border: 1px solid var(--line);
+      vertical-align: top;
+      color: var(--ink-2);
+    }
+
+    tbody tr:nth-child(even) td {
+      background: #f8fafc;
+    }
+
+    table.compact-table td, table.compact-table th {
+      padding: 1.5mm 2.3mm;
+      font-size: 8.2pt;
+    }
+
+    /* MENU ACROBAT CARD */
+    .acrobat-menu-box {
+      background: #181a1f;
+      color: #f1f5f9;
+      border-radius: 10px;
+      padding: 4mm 5mm;
+      margin: 3mm 0 4mm 0;
+      border: 1px solid #334155;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .acrobat-menu-title {
+      font-size: 8.4pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #93c5fd;
+      margin-bottom: 2.5mm;
+    }
+
+    .acrobat-menu-item {
+      display: grid;
+      grid-template-columns: 74mm 1fr;
+      gap: 4mm;
+      padding: 1.8mm 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 8.7pt;
+    }
+
+    .acrobat-menu-item code {
+      background: rgba(37, 99, 235, 0.22);
+      border-color: rgba(96, 165, 250, 0.35);
+      color: #e0f2fe;
+      font-size: 8pt;
+    }
+
+    /* FENÊTRE MACOS + CAPTURE D'ÉCRAN */
+    .figure-frame {
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0f172a;
+      box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+      margin: 3mm 0 3.8mm 0;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .figure-frame.compact {
+      width: 90%;
+      margin-left: auto;
+      margin-right: auto;
+    }
+
+    .window-bar {
+      height: 22px;
+      background: #1e293b;
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .window-dots {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .w-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .w-red { background: #ef4444; }
+    .w-yel { background: #f59e0b; }
+    .w-grn { background: #10b981; }
+
+    .window-title {
+      font-size: 7.8pt;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+
+    .figure-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .figure-caption {
+      background: #f8fafc;
+      border-top: 1px solid #e2e8f0;
+      padding: 2.2mm 3.5mm;
+      font-size: 8.3pt;
+      color: var(--ink-2);
+    }
+
+    /* HOTFOLDER SHOWCASE */
+    .hf-showcase {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      gap: 4mm;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 4mm 5mm;
+      margin: 3mm 0 4mm 0;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .hf-folder-card {
+      display: flex;
+      align-items: center;
+      gap: 3.5mm;
+    }
+
+    .hf-folder-card img {
+      width: 18mm;
+      height: 18mm;
+      flex-shrink: 0;
+    }
+
+    .hf-arrow {
+      font-size: 15pt;
+      font-weight: 800;
+      color: var(--blue);
+      text-align: center;
+      padding: 0 2mm;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4mm;
+      margin: 2.5mm 0 3.5mm 0;
+    }
+
+    .mini-box {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 3mm 3.8mm;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .mini-box h3 {
+      margin-top: 0;
+      color: var(--navy);
+    }
+
+    .section-spacer {
+      margin-top: 6mm;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ==================== PAGE 1 : COUVERTURE ==================== -->
+  <section class="cover">
+    <div class="cover-glow"></div>
+    <div class="crop-mark crop-tl"></div>
+    <div class="crop-mark crop-tr"></div>
+    <div class="crop-mark crop-bl"></div>
+    <div class="crop-mark crop-br"></div>
+
+    <div class="cover-top">
+      <div class="cover-brand-inline">PrintGuard Pro</div>
+      <div class="cover-badge">v1.2.1 · Adobe Acrobat Pro 26.1 · macOS Intel &amp; Apple Silicon</div>
+    </div>
+
+    <div class="cover-hero">
+      <img class="cover-logo" src="assets/logo-printguard.svg" alt="Logo PrintGuard Pro" />
+      <div class="cover-eyebrow">Documentation Officielle</div>
+      <h1 class="cover-title">Guide Utilisateur</h1>
+      <p class="cover-subtitle">
+        Suite complète de contrôle en amont (<em>Preflight</em>), Listes d’Actions correctives,
+        Inspecteur d’objets &amp; carte d’encrage TAC, et traitement automatisé par Hotfolder pour la production prépresse.
+      </p>
+    </div>
+
+    <div class="cover-features">
+      <div class="cover-card">
+        <div class="cover-card-kicker">01 · Contrôle en amont</div>
+        <h3>Preflight Prépresse</h3>
+        <p>5 profils normalisés (Offset 300 DPI, PDF/X-1a, PDF/X-4, Grand Format, Numérique) avec rapports HTML et PDF annotés.</p>
+      </div>
+      <div class="cover-card">
+        <div class="cover-card-kicker">02 · Automatisation</div>
+        <h3>Listes d’Actions &amp; Profils ICC</h3>
+        <p>10 recettes en 1 clic (dont FOGRA51/52, traits de coupe et surimpression noir 100 % K) et 14 briques composables : fond perdu 3 mm, hirondelles, CMJN ICC, TAC ≤ 300 %.</p>
+      </div>
+      <div class="cover-card">
+        <div class="cover-card-kicker">03 · Inspection Visuelle</div>
+        <h3>Inspecteur &amp; Carte TAC</h3>
+        <p>Calques Boîtes PDF, anomalies surlignées, objets cliquables, carte thermique d’encrage et édition des boîtes en mm.</p>
+      </div>
+      <div class="cover-card">
+        <div class="cover-card-kicker">04 · Dossiers Bureau</div>
+        <h3>Hotfolder Automatique</h3>
+        <p>Dépôt et Sortie sur le Bureau avec archivage automatique des originaux, notifications macOS et quarantaine des erreurs.</p>
+      </div>
+    </div>
+
+    <div class="cover-footer">
+      <div>100 % non-intrusif · Zéro modification d’Adobe Acrobat.app · Protection par code PIN matériel</div>
+      <div class="cmyk-bar">
+        <span>CMJN</span>
+        <span class="cmyk-dot c-cyan"></span>
+        <span class="cmyk-dot c-mag"></span>
+        <span class="cmyk-dot c-yel"></span>
+        <span class="cmyk-dot c-key"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PAGE 2 : SOMMAIRE & GARANTIES ==================== -->
+  <section>
+    <h1 class="doc-section"><span class="sec-num">≡</span> Sommaire &amp; Garanties</h1>
+
+    <div class="toc-grid">
+      <div class="toc-item"><span class="toc-num">1</span> Prérequis et compatibilité</div>
+      <div class="toc-item"><span class="toc-num">6</span> Automatisation par Hotfolder</div>
+      <div class="toc-item"><span class="toc-num">2</span> Installation et activation par code PIN</div>
+      <div class="toc-item"><span class="toc-num">7</span> Rapports de contrôle et fichiers générés</div>
+      <div class="toc-item"><span class="toc-num">3</span> Choisir son mode de travail</div>
+      <div class="toc-item"><span class="toc-num">8</span> Gestion du PIN, sécurité et mises à jour</div>
+      <div class="toc-item"><span class="toc-num">4</span> Utiliser PrintGuard Pro dans Acrobat Pro</div>
+      <div class="toc-item"><span class="toc-num">9</span> Désinstallation propre</div>
+      <div class="toc-item"><span class="toc-num">5</span> Maîtriser PrintGuard Studio</div>
+      <div class="toc-item"><span class="toc-num">10</span> Dépannage et emplacements techniques</div>
+      <div class="toc-sub">
+        <span>5.1 Barre supérieure</span> ·
+        <span>5.2 Onglet Contrôle</span> ·
+        <span>5.3 Onglet Actions</span> ·
+        <span>5.4 Onglet Encres</span> ·
+        <span>5.5 Aperçu &amp; raccourcis</span> ·
+        <span>5.6 Inspecteur droite</span>
+      </div>
+    </div>
+
+    <div class="callout green">
+      <div class="callout-title">Deux garanties fondamentales pour votre environnement de production</div>
+      <ul>
+        <li><strong>100 % sûr pour Adobe Acrobat :</strong> aucune modification n’est apportée à <code>/Applications/Adobe Acrobat DC/Adobe Acrobat.app/</code> et aucun binaire C++ n’est injecté. Seul un script léger (<code>PrintGuardPro.js</code>) est déposé dans le dossier utilisateur d’Acrobat, relié à un moteur local isolé sur <code>127.0.0.1:47821</code>.</li>
+        <li><strong>Vos originaux ne sont jamais écrasés :</strong> toute correction, édition de boîtes ou annotation produit un nouveau fichier dans <code>PrintGuard - Sortie</code> (<code>_fixed.pdf</code>, <code>_edited.pdf</code>, <code>_preflight_annotated.pdf</code>).</li>
+      </ul>
+    </div>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">1</span> Prérequis et compatibilité</h1>
+    <ul>
+      <li><strong>Système d’exploitation :</strong> macOS (architecture Intel <code>x86_64</code> ou Apple Silicon <code>arm64</code>).</li>
+      <li><strong>Python 3 :</strong> requis pour le moteur prépresse. S’il est absent, macOS propose l’installation des outils en ligne de commande (<code>xcode-select --install</code>).</li>
+      <li><strong>Adobe Acrobat Pro 26.1 :</strong> nécessaire uniquement pour utiliser le menu <em>PrintGuard Pro</em> dans Acrobat et ouvrir automatiquement les PDF corrigés ou annotés.</li>
+      <li><strong>Navigateur web moderne :</strong> Safari, Chrome, Edge ou Firefox pour utiliser <strong>PrintGuard Studio</strong> sur <code>http://127.0.0.1:47821</code>.</li>
+    </ul>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">2</span> Installation via l’image disque (.dmg) et activation</h1>
+
+    <div class="steps-grid">
+      <div class="step-card">
+        <div class="step-card-head">
+          <span class="step-badge">1</span>
+          <span class="step-card-title">Ouvrir le .dmg et installer</span>
+        </div>
+        <p>Double-cliquez sur <strong><code>PrintGuardPro-1.2.1.dmg</code></strong> pour monter le volume <em>PrintGuard Pro 1.2.1</em>, puis double-cliquez sur <code>install.command</code>.</p>
+        <ul>
+          <li>Crée le venv isolé dans <code>~/Library/Application Support/PrintGuardPro/venv</code> et déploie le moteur dans <code>app/</code>.</li>
+          <li>Installe <code>PrintGuardPro.js</code> dans <code>~/Library/Application Support/Adobe/Acrobat/DC/JavaScripts/</code>.</li>
+          <li>Crée <code>PrintGuard - Dépôt</code> et <code>PrintGuard - Sortie</code> sur le Bureau et démarre <code>com.printguardpro.engine</code>.</li>
+        </ul>
+      </div>
+
+      <div class="step-card">
+        <div class="step-card-head">
+          <span class="step-badge">2</span>
+          <span class="step-card-title">Définir le code PIN puis éjecter</span>
+        </div>
+        <p>Toujours depuis le volume <code>.dmg</code> monté, double-cliquez sur <code>set_pin.command</code> (impérativement après <code>install.command</code>).</p>
+        <ul>
+          <li>Saisissez et confirmez un PIN de <strong>4 à 32 caractères</strong> (saisie masquée).</li>
+          <li>Haché localement en <strong>PBKDF2-HMAC-SHA256</strong> (200 000 itérations) dans <code>pin_config.json</code> (droits <code>0600</code>).</li>
+          <li>Une fois terminé, vous pouvez <strong>éjecter le volume <code>.dmg</code></strong>.</li>
+        </ul>
+      </div>
+
+      <div class="step-card">
+        <div class="step-card-head">
+          <span class="step-badge">3</span>
+          <span class="step-card-title">Redémarrer Adobe Acrobat Pro</span>
+        </div>
+        <p>Quittez complètement <strong>Adobe Acrobat Pro 26.1</strong> (<kbd>Cmd</kbd>+<kbd>Q</kbd>), puis rouvrez-le afin qu’Acrobat charge le menu <strong>PrintGuard Pro</strong>.</p>
+      </div>
+
+      <div class="step-card">
+        <div class="step-card-head">
+          <span class="step-badge">4</span>
+          <span class="step-card-title">Activer ce Mac (1re utilisation)</span>
+        </div>
+        <p>Saisissez votre PIN une seule fois dans Acrobat ou dans PrintGuard Studio. Un jeton HMAC est lié à l’identifiant matériel (<code>IOPlatformUUID</code>) du Mac : le PIN n’est plus redemandé ensuite.</p>
+        <p><strong>Anti-bruteforce :</strong> après 5 essais erronés, verrouillage progressif (30 s, puis doublement).</p>
+      </div>
+    </div>
+
+    <div class="callout amber">
+      <div class="callout-title">Astuce macOS Gatekeeper</div>
+      <p>Si macOS bloque l’ouverture d’un fichier <code>.command</code> lors du premier lancement, faites un <strong>clic droit → Ouvrir</strong> sur le fichier puis confirmez l’exécution.</p>
+    </div>
+  </section>
+
+  <!-- ==================== SECTION 3 & 4 : MODES & ACROBAT ==================== -->
+  <section class="page-break">
+    <h1 class="doc-section"><span class="sec-num">3</span> Choisir son mode de travail</h1>
+    <p>PrintGuard Pro met le même moteur prépresse à disposition via trois points d’entrée complémentaires :</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 24%;">Mode</th>
+          <th style="width: 44%;">Idéal pour…</th>
+          <th style="width: 32%;">Comment y accéder</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Adobe Acrobat Pro</strong></td>
+          <td>Contrôler, annoter ou corriger en un clic le PDF déjà ouvert à l’écran.</td>
+          <td>Menu <strong>Modules externes (Extensions) → PrintGuard Pro</strong> <em>(ou Édition → PrintGuard Pro)</em></td>
+        </tr>
+        <tr>
+          <td><strong>PrintGuard Studio</strong></td>
+          <td>Inspecter visuellement les pages, afficher la carte d’encrage TAC, ajuster les boîtes en mm, créer des recettes sur mesure et piloter le Hotfolder.</td>
+          <td>Double-cliquer sur <code>start_studio.command</code> ou ouvrir <code>http://127.0.0.1:47821</code></td>
+        </tr>
+        <tr>
+          <td><strong>Hotfolder Bureau</strong></td>
+          <td>Traiter des lots de PDF en arrière-plan sans ouvrir d’interface.</td>
+          <td>Glisser-déposer vos PDF dans <code>PrintGuard - Dépôt</code> sur le Bureau</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">4</span> Utiliser PrintGuard Pro depuis Adobe Acrobat Pro</h1>
+    <p>Dans Adobe Acrobat Pro 26.1, ouvrez le menu <strong>Modules externes (Extensions) → PrintGuard Pro</strong> <em>(nouvelle interface)</em> ou <strong>Édition → PrintGuard Pro</strong> <em>(interface classique)</em> :</p>
+
+    <div class="acrobat-menu-box">
+      <div class="acrobat-menu-title">Menu PrintGuard Pro dans Adobe Acrobat Pro 26.1</div>
+      <div class="acrobat-menu-item">
+        <div><code>1. Analyser ce PDF dans PrintGuard Studio</code></div>
+        <div>Envoie le document actif vers PrintGuard Studio, lance l’analyse prépresse et ouvre l’interface web directement sur la page en cours.</div>
+      </div>
+      <div class="acrobat-menu-item">
+        <div><code>2. Contrôle Offset &amp; Rapport annoté dans Acrobat</code></div>
+        <div>Exécute le profil <em>Offset / Imprimerie CMJN (Standard)</em>, affiche le bilan (erreurs / alertes), crée <code>_preflight_annotated.pdf</code> et l’ouvre dans Acrobat avec les commentaires aux coordonnées exactes.</div>
+      </div>
+      <div class="acrobat-menu-item">
+        <div><code>3. Préparer Papier Couché — FOGRA51 (Bleed 3mm + CMJN)</code></div>
+        <div>Prépare le PDF pour papier couché (ISO 12647-2 <em>PSO Coated v3</em>) : fond perdu 3 mm, séparation CMJN FOGRA51, noir texte 100 % K en surimpression (<code>OP</code>/<code>op</code> + <code>OPM 1</code>), TAC ≤ 300 % et <code>OutputIntent FOGRA51</code>.</div>
+      </div>
+      <div class="acrobat-menu-item">
+        <div><code>4. Préparer Papier Offset — FOGRA52 (Bleed 3mm + CMJN)</code></div>
+        <div>Prépare le PDF pour papier offset / non couché (ISO 12647-2 <em>PSO Uncoated v3</em>) : fond perdu 3 mm, séparation CMJN FOGRA52, noir texte 100 % K en surimpression (<code>OP</code>/<code>op</code> + <code>OPM 1</code>), TAC ≤ 300 % et <code>OutputIntent FOGRA52</code>.</div>
+      </div>
+      <div class="acrobat-menu-item">
+        <div><code>5. Inspecter Boîtes de la page active (mm)</code></div>
+        <div>Affiche instantanément une boîte de dialogue indiquant les dimensions en mm de <code>Media</code>, <code>Crop</code>, <code>Trim</code>, <code>Bleed</code> et <code>Art</code> pour la page active.</div>
+      </div>
+      <div class="acrobat-menu-item">
+        <div><code>6. Ouvrir PrintGuard Studio (sans PDF)</code></div>
+        <div>Ouvre directement <code>http://127.0.0.1:47821</code> dans votre navigateur par défaut.</div>
+      </div>
+    </div>
+
+    <div class="callout">
+      <div class="callout-title">Bonnes pratiques Acrobat</div>
+      <p>Enregistrez votre PDF sur disque avant de lancer les commandes 1 à 4. Si le document contient des modifications non enregistrées, Acrobat vous avertit que l’analyse portera sur la dernière version enregistrée sur disque.</p>
+    </div>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">5</span> Maîtriser PrintGuard Studio</h1>
+    <p>Ouvrez le Studio via <code>start_studio.command</code> (depuis le <code>.dmg</code>), l’entrée n° 6 du menu Acrobat ou l’adresse <code>http://127.0.0.1:47821</code>.</p>
+
+    <h2>5.1 Barre supérieure et chargement d’un PDF</h2>
+    <ul>
+      <li><strong>Charger un document :</strong> bouton <strong>📂 Ouvrir</strong> (sélecteur macOS), <strong>⬆️ Importer</strong> ou glisser-déposer directement sur la zone centrale. Le nom du fichier actif s’affiche dans la pilule centrale gauche.</li>
+      <li><strong>Fil d’Ariane :</strong> <code>1 Charger › 2 Contrôler › 3 Valider</code> indique l’étape en cours.</li>
+      <li><strong>Outils à droite :</strong> badge <strong>⬆️ Mise à jour</strong> (si disponible), pastille d’état (<code>Prêt</code>, <code>À jour</code>, <code>Correction…</code>), bouton <strong>↗️ Ouvrir dans Acrobat</strong> et menu <strong>Exporter ▾</strong> (<em>💬 Annoter &amp; Ouvrir dans Acrobat</em>, <em>📄 Rapport HTML imprimable</em>, <em>🔄 Vérifier les mises à jour</em>, <em>🔒 Verrouiller ce Mac</em>).</li>
+    </ul>
+
+    <div class="figure-frame">
+      <div class="window-bar">
+        <div class="window-dots"><span class="w-dot w-red"></span><span class="w-dot w-yel"></span><span class="w-dot w-grn"></span></div>
+        <div class="window-title">PrintGuard Studio — Onglet Contrôle (Preflight) &amp; Aperçu Boîtes / Anomalies</div>
+        <div style="width: 32px;"></div>
+      </div>
+      <img src="assets/screen_preflight.png" alt="PrintGuard Studio — Contrôle Preflight" />
+      <div class="figure-caption"><strong>Figure 1 :</strong> Interface principale — Barre de flux en haut, panneau Contrôle avec verdict et anomalies groupées à gauche, aperçu central avec boîtes et zones d’anomalies, inspecteur TAC/Boîtes à droite.</div>
+    </div>
+  </section>
+
+  <!-- ==================== SECTION 5.2 : PREFLIGHT ==================== -->
+  <section class="page-break">
+    <h2>5.2 Onglet Contrôle (Preflight)</h2>
+    <p>Sélectionnez un profil de contrôle puis cliquez sur <strong>Contrôler</strong>. L’analyseur examine les boîtes PDF, le fond perdu, la résolution effective et la proportionnalité des images, les espaces couleur (RVB, Lab, tons directs), les polices non incorporées ou Type 3, la typographie (petit texte, noir RVB/quadri, <strong>texte noir 100 % K en défonce sur fond coloré <code>BLACK_TEXT_KNOCKOUT</code></strong>), les filets fins, la surimpression blanche (évaluée selon l’état graphique actif, sans faux positif), les transparences, les calques masqués (OCG), l’<code>OutputIntent</code> PDF/X et le taux d’encrage maximal (TAC, limité à la <code>BleedBox</code> lorsqu’elle est déclarée afin d’exclure les traits de coupe <code>/All</code>).</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 21%;">Profil intégré</th>
+          <th style="width: 17%;">Résolution images</th>
+          <th style="width: 14%;">Fond perdu</th>
+          <th style="width: 17%;">Couleurs</th>
+          <th style="width: 17%;">Texte / Filets</th>
+          <th style="width: 14%;">TAC &amp; Norme</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Offset / Imprimerie CMJN (Standard)</strong></td>
+          <td>≥ 300 DPI <em>(alerte &lt; 250)</em> · 1-bit ≥ 600 DPI</td>
+          <td><strong>3,0 mm</strong> <em>(Trim &amp; Bleed requis)</em></td>
+          <td>RVB &amp; Lab interdits · max 4 tons directs</td>
+          <td>Texte ≥ 5 pt · Noir riche ≤ 14 pt · Filets ≥ 0,25 pt</td>
+          <td><strong>300 %</strong> · Transp. OK · PDF/X optionnel</td>
+        </tr>
+        <tr>
+          <td><strong>PDF/X-1a:2001 Strict</strong></td>
+          <td>≥ 300 DPI <em>(alerte &lt; 250)</em> · 1-bit ≥ 600 DPI</td>
+          <td><strong>3,0 mm</strong> <em>(Trim &amp; Bleed requis)</em></td>
+          <td>RVB &amp; Lab interdits · max 4 tons directs</td>
+          <td>Texte ≥ 5 pt · Noir riche ≤ 14 pt · Filets ≥ 0,25 pt</td>
+          <td><strong>300 %</strong> · <strong>Transp. interdites</strong> · PDF/X requis</td>
+        </tr>
+        <tr>
+          <td><strong>PDF/X-4:2010</strong></td>
+          <td>≥ 300 DPI <em>(alerte &lt; 220)</em> · 1-bit ≥ 600 DPI</td>
+          <td><strong>3,0 mm</strong> <em>(Trim &amp; Bleed requis)</em></td>
+          <td>RVB interdit · <strong>Lab OK</strong> · max 6 tons directs</td>
+          <td>Texte ≥ 4,5 pt · Noir riche ≤ 12 pt · Filets ≥ 0,2 pt</td>
+          <td><strong>320 %</strong> · Transp. OK · PDF/X requis</td>
+        </tr>
+        <tr>
+          <td><strong>Grand Format / Signalétique</strong></td>
+          <td>≥ 150 DPI <em>(alerte &lt; 120)</em> · 1-bit ≥ 300 DPI</td>
+          <td><strong>5,0 mm</strong> <em>(Trim &amp; Bleed requis)</em></td>
+          <td>RVB &amp; Lab OK · max 8 tons directs</td>
+          <td>Texte ≥ 6 pt · Filets ≥ 0,5 pt</td>
+          <td><strong>320 %</strong> · Transp. OK · PDF/X optionnel</td>
+        </tr>
+        <tr>
+          <td><strong>Numérique / Écran RVB</strong></td>
+          <td>≥ 96 DPI <em>(alerte &lt; 72)</em> · 1-bit ≥ 150 DPI</td>
+          <td>Non requis (0 mm)</td>
+          <td>RVB &amp; Lab OK · max 99 tons directs</td>
+          <td>Texte ≥ 4 pt · Filets non vérifiés</td>
+          <td>400 % · Transp. OK · PDF/X optionnel</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="mini-box">
+        <h3>Verdict et filtres rapides</h3>
+        <p>Le bandeau affiche l’état (<em>✅ Prêt pour l'impression</em>, <em>⚠️ À vérifier</em>, <em>🛑 Corrections requises</em>) et un bouton <strong>⚡ Corriger automatiquement (Offset)</strong> dès qu’une anomalie est réparable. Filtrez par <strong>Tout</strong>, <strong>Erreurs</strong>, <strong>Alertes</strong> ou <strong>Page active</strong>.</p>
+      </div>
+      <div class="mini-box">
+        <h3>Localisation et correction ciblée</h3>
+        <p>Les anomalies sont regroupées par catégorie (30 éléments visibles par groupe avec bouton <em>Afficher tout</em>). Cliquer sur une carte bascule sur sa page et la surligne sur l’aperçu ; un bouton <strong>⚡ Corriger</strong> permet une correction unitaire directe.</p>
+      </div>
+    </div>
+
+    <h2 class="page-break">5.3 Onglet Actions (Listes d’Actions)</h2>
+    <p>Les recettes en 1 clic enregistrent toujours un nouveau fichier dans <code>PrintGuard - Sortie</code> (<code>_fixed.pdf</code>) et relancent le contrôle. Utilisez <strong>⚡ Exécuter</strong> pour rester dans le Studio ou <strong>+ Acrobat</strong> pour ouvrir le résultat dans Acrobat.</p>
+
+    <div class="figure-frame compact" style="width: 78%;">
+      <div class="window-bar">
+        <div class="window-dots"><span class="w-dot w-red"></span><span class="w-dot w-yel"></span><span class="w-dot w-grn"></span></div>
+        <div class="window-title">PrintGuard Studio — Onglet Actions : Recettes FOGRA51 / FOGRA52 &amp; constructeur</div>
+        <div style="width: 32px;"></div>
+      </div>
+      <img src="assets/screen_actions.png" alt="PrintGuard Studio — Actions" />
+      <div class="figure-caption"><strong>Figure 2 :</strong> Les recettes prêtes à l’emploi (en tête : <em>FOGRA51 Papier couché</em> et <em>FOGRA52 Papier offset / non couché</em>) et la section dépliable <em>Composer une liste d’actions personnalisée</em>.</div>
+    </div>
+
+    <div class="callout" style="margin: 1.8mm 0 2mm 0; padding: 2.4mm 3.8mm;">
+      <div class="callout-title">Profils colorimétriques FOGRA51 vs FOGRA52 (ISO 12647-2:2013)</div>
+      <p style="font-size: 8.3pt;"><strong>FOGRA51 (<code>PSO Coated v3</code>)</strong> cible le <strong>papier couché</strong> brillant/mat ; <strong>FOGRA52 (<code>PSO Uncoated v3</code>)</strong> cible le <strong>papier offset / non couché</strong> (absorption d’encre plus élevée). Les deux convertissent via LittleCMS 2 (<code>PSOcoated_v3.icc</code> / <code>PSOuncoated_v3_FOGRA52.icc</code>), plafonnent le TAC à <strong>300 %</strong> et intègrent l’<code>OutputIntent</code> PDF/X correspondant.</p>
+    </div>
+
+    <h3 style="margin: 1.8mm 0 1mm 0;">Les 10 recettes intégrées en 1 clic</h3>
+    <ul style="font-size: 7.7pt; line-height: 1.3; margin-bottom: 0;">
+      <li><strong>Préparer Papier Couché — FOGRA51 (PSO Coated v3) :</strong> fond perdu 3 mm (préservé ou miroir), conversion CMJN <code>FOGRA51</code> + <code>OutputIntent</code>, noir texte 100 % K <strong>en surimpression</strong>, TAC ≤ 300 % et suppression calques masqués.</li>
+      <li><strong>Préparer Papier Offset / Non couché — FOGRA52 (PSO Uncoated v3) :</strong> idem avec séparation CMJN <code>FOGRA52</code> adaptée au papier offset / non couché et <code>OutputIntent FOGRA52</code>.</li>
+      <li><strong>Préparer pour Impression Offset (Tout-en-un) :</strong> fond perdu 3 mm (préservé ou miroir), RVB → CMJN générique, noir texte 100 % K <strong>en surimpression</strong> et suppression des calques masqués.</li>
+      <li><strong>Ajouter fond perdu 3 mm (Miroir bords) :</strong> étend les bords de la <code>TrimBox</code> de 3 mm par effet miroir et met à jour <code>TrimBox</code> &amp; <code>BleedBox</code>.</li>
+      <li><strong>Ajouter traits de coupe (Hirondelles) :</strong> trace 8 traits vectoriels aux coins de la <code>TrimBox</code> (5 mm, décalage 3 mm, 0,25 pt, repérage <code>/All</code> ou 100 % K) et agrandit la <code>MediaBox</code> si besoin.</li>
+      <li><strong>Fond perdu 3 mm + Traits de coupe :</strong> génère 3 mm de fond perdu miroir (si absent) puis trace les hirondelles hors fond perdu.</li>
+      <li><strong>Convertir RVB → CMJN &amp; Noir 100% K :</strong> convertit images, vecteurs et textes RVB en CMJN (GCR) et force les noirs sombres en <code>0/0/0/100 K</code> <strong>en surimpression</strong>.</li>
+      <li><strong>Aplatir transparences &amp; Optimiser 300 DPI :</strong> rastérise les pages en CMJN 300 DPI pour compatibilité RIP ancienne génération / PDF/X-1a.</li>
+      <li><strong>Optimiser poids fichier (Images 150 DPI) :</strong> rééchantillonne les images &gt; 180 DPI à 150 DPI et supprime les calques masqués.</li>
+      <li><strong>Limiter le taux d'encrage (TAC ≤ 300%) :</strong> réduit la somme C+M+J+N des images CMJN dépassant 300 %.</li>
+    </ul>
+  </section>
+
+  <!-- ==================== SECTION 5.3 SUITE + 5.4 ==================== -->
+  <section class="page-break">
+    <h3 style="margin-top: 0;">Catalogue des 14 briques du constructeur personnalisé</h3>
+    <p>Dans <em>Composer une liste d’actions personnalisée</em>, ajoutez vos étapes via <strong>+ Ajouter</strong>, enregistrez la recette avec <strong>💾</strong> (réutilisable aussi dans le Hotfolder), réinitialisez avec <strong>✕</strong> ou exécutez avec <strong>▶ Exécuter les étapes</strong> :</p>
+
+    <table class="compact-table">
+      <thead>
+        <tr>
+          <th style="width: 34%;">Étape du catalogue</th>
+          <th style="width: 66%;">Action effectuée et paramètres par défaut</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Définir TrimBox &amp; BleedBox</strong></td><td>Normalise <code>MediaBox</code>, <code>TrimBox</code> et <code>BleedBox</code> (<code>bleed_mm: 3.0</code>, <code>margin_mm: 5.0</code>).</td></tr>
+        <tr><td><strong>Générer fond perdu (Miroir)</strong></td><td>Étend les bords de la <code>TrimBox</code> par effet miroir dans la <code>BleedBox</code> (<code>bleed_mm: 3.0</code>).</td></tr>
+        <tr><td><strong>Ajouter traits de coupe (Hirondelles)</strong></td><td>Trace 8 traits vectoriels aux coins de la <code>TrimBox</code> (<code>offset_mm: 3.0</code>, <code>length_mm: 5.0</code>, <code>stroke_pt: 0.25</code>, <code>registration_color: True</code>).</td></tr>
+        <tr><td><strong>Convertir RVB → CMJN</strong></td><td>Convertit images et tracés/textes RVB en CMJN (paramètre optionnel <code>profile</code> : Standard, <code>FOGRA51</code> ou <code>FOGRA52</code>).</td></tr>
+        <tr><td><strong>Convertir profil CMJN (FOGRA51 / FOGRA52)</strong></td><td>Convertit images RVB/CMJN et vecteurs vers <code>FOGRA51</code> (couché) ou <code>FOGRA52</code> (offset/non couché) et intègre l’<code>OutputIntent</code> PDF/X.</td></tr>
+        <tr><td><strong>Forcer texte noir 100% K + Surimpression</strong></td><td>Convertit les noirs RVB / gris neutres et noirs riches neutres en <code>0 0 0 1</code> (100 % K) et active la surimpression (<code>OP</code>/<code>op</code> + <code>OPM 1</code>).</td></tr>
+        <tr><td><strong>Surimpression du noir 100% K</strong></td><td>Active <code>OP</code>/<code>op</code> + <code>OPM 1</code> sur les textes et tracés déjà en noir 100 % K sans altérer le blanc ni les couleurs (<code>overprint_fill</code>, <code>overprint_stroke</code>, <code>min_k: 0.98</code>).</td></tr>
+        <tr><td><strong>Rééchantillonner images (DPI)</strong></td><td>Réduit les images dépassant <code>trigger_dpi</code> (360 DPI) vers <code>target_dpi</code> (300 DPI).</td></tr>
+        <tr><td><strong>Limiter TAC (Encrage images)</strong></td><td>Plafonne <code>C+M+J+N</code> des images CMJN à <code>max_tac</code> (300 %).</td></tr>
+        <tr><td><strong>Mettre à l'échelle / Centrer (mm)</strong></td><td>Adapte proportionnellement le contenu dans un format cible en mm (défaut A4 <code>210 × 297 mm</code>).</td></tr>
+        <tr><td><strong>Supprimer calques masqués (OCG)</strong></td><td>Retire du flux PDF le contenu des calques actuellement masqués.</td></tr>
+        <tr><td><strong>Convertir Tons directs → CMJN</strong></td><td>Convertit les encres <em>Separation / Pantone</em> en équivalent CMJN.</td></tr>
+        <tr><td><strong>Renommer un Ton direct</strong></td><td>Renomme une séparation dans les ressources PDF (ex. <code>Spot1</code> → <code>CutContour</code>).</td></tr>
+        <tr><td><strong>Aplatir transparences (CMJN)</strong></td><td>Rastérise les pages contenant des transparences en CMJN haute résolution (<code>300 DPI</code>).</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout green" style="margin: 2.2mm 0 2.5mm 0; padding: 2.3mm 3.5mm;">
+      <div class="callout-title">Surimpression du noir 100 % K &amp; Traits de coupe en repérage (/All)</div>
+      <p style="font-size: 8.1pt;">Le noir 100 % K sur fond coloré reçoit automatiquement <code>/OP</code> / <code>/op true</code> et <code>/OPM 1</code> (y compris après <code>/GS0 gs</code> sur les exports InDesign), tandis que le blanc et les images restent en défonce. Les traits de coupe utilisent <code>/Separation /All</code> à 100 % pour apparaître sur toutes les plaques.</p>
+    </div>
+
+    <h2>5.4 Onglet Encres &amp; Polices</h2>
+    <p>Affiche la liste des <strong>tons directs / Pantone</strong> détectés et l’inventaire complet des <strong>polices du document</strong> (nom, format, statut <em>✅ Incorporée</em> ou <em>❌ NON incorporée</em>, et numéros de pages).</p>
+  </section>
+
+  <!-- ==================== SECTION 5.5 & 5.6 : APERÇU, TAC & INSPECTEUR ==================== -->
+  <section class="page-break">
+    <h2 style="margin-top: 0;">5.5 Aperçu central, carte thermique TAC et raccourcis clavier</h2>
+    <p>La légende en haut du canevas rappelle le code couleur des repères : <strong>TrimBox</strong> (vert), <strong>BleedBox</strong> (rouge pointillé), <strong>MediaBox</strong> (bleu) et <strong>Anomalie</strong> (rose/orange). Le dock flottant permet de changer de page, zoomer et activer les 4 calques : <strong>Boîtes</strong>, <strong>Anomalies</strong>, <strong>Objets</strong> (cliquables) et <strong>TAC</strong>. Lorsque <strong>TAC</strong> est coché, une carte thermique s’affiche : ambre entre <code>(limite − 30 %)</code> et la limite, rouge vif au-dessus de la limite du profil.</p>
+
+    <div class="figure-frame compact">
+      <div class="window-bar">
+        <div class="window-dots"><span class="w-dot w-red"></span><span class="w-dot w-yel"></span><span class="w-dot w-grn"></span></div>
+        <div class="window-title">PrintGuard Studio — Carte thermique d’encrage TAC, Objets cliquables &amp; Inspecteur de droite</div>
+        <div style="width: 32px;"></div>
+      </div>
+      <img src="assets/screen_tac_inspector.png" alt="PrintGuard Studio — Carte TAC et Inspecteur" />
+      <div class="figure-caption"><strong>Figure 3 :</strong> Surcouche <em>TAC</em> active (bloc dense surligné en rouge à 366,3 %) avec mode <em>Objets</em> activé et propriétés de l’image sélectionnée dans l’inspecteur de droite.</div>
+    </div>
+
+    <div class="two-col" style="margin-top: 2mm;">
+      <div class="mini-box" style="padding: 2.5mm 3.5mm;">
+        <h3>Raccourcis clavier</h3>
+        <table class="compact-table" style="margin: 1.5mm 0 0 0;">
+          <tbody>
+            <tr><td style="width: 34%;"><kbd>←</kbd> / <kbd>→</kbd></td><td>Page précédente / suivante</td></tr>
+            <tr><td><kbd>+</kbd> / <kbd>-</kbd></td><td>Zoom avant / arrière</td></tr>
+            <tr><td><kbd>0</kbd></td><td>Ajuster la page à l’écran</td></tr>
+            <tr><td><kbd>B</kbd></td><td>Afficher / masquer les boîtes PDF</td></tr>
+            <tr><td><kbd>T</kbd></td><td>Afficher / masquer la carte TAC</td></tr>
+            <tr><td><kbd>Échap</kbd></td><td>Fermer le menu <em>Exporter ▾</em></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mini-box" style="padding: 2.5mm 3.5mm;">
+        <h3>5.6 Inspecteur de droite (TAC, Boîtes, Objets)</h3>
+        <ul style="font-size: 8.5pt; margin-bottom: 0;">
+          <li><strong>Page &amp; Encrage (TAC) :</strong> jauge avec repère 300 %, TAC moyen, surface au-dessus du seuil, espaces couleur, transparences et surimpression.</li>
+          <li><strong>Boîtes PDF (mm) :</strong> résumé de <code>MediaBox</code>, <code>TrimBox</code> et fond perdu (G/D/H/B). Dépliez <em>Ajuster les boîtes manuellement</em> pour saisir <code>Trim X</code>, <code>Y</code>, <code>Largeur</code>, <code>Hauteur</code> et <code>Marge fond perdu</code>, puis cliquez sur <strong>✂️ Appliquer sur cette page</strong> (génère <code>_edited.pdf</code>).</li>
+          <li><strong>Objet sélectionné :</strong> cliquez sur un élément pour voir ses coordonnées en mm, sa résolution DPI (image), sa police/corps (texte) ou son épaisseur de filet (vecteur).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SECTION 6 : HOTFOLDER ==================== -->
+  <section class="page-break">
+    <h1 class="doc-section"><span class="sec-num">6</span> Automatisation par Hotfolder (Dossiers Bureau)</h1>
+
+    <div class="hf-showcase">
+      <div class="hf-folder-card">
+        <img src="assets/icon-depot.png" alt="Icône PrintGuard - Dépôt" />
+        <div>
+          <strong style="color: var(--navy); font-size: 9.8pt;">PrintGuard - Dépôt</strong>
+          <p style="margin: 1mm 0 0 0; font-size: 8.4pt;">Déposez vos PDF à traiter dans ce dossier sur votre Bureau. Le moteur attend la fin de copie et valide l’en-tête <code>%PDF-</code>.</p>
+        </div>
+      </div>
+      <div class="hf-arrow">➜</div>
+      <div class="hf-folder-card">
+        <img src="assets/icon-sortie.png" alt="Icône PrintGuard - Sortie" />
+        <div>
+          <strong style="color: var(--navy); font-size: 9.8pt;">PrintGuard - Sortie</strong>
+          <p style="margin: 1mm 0 0 0; font-size: 8.4pt;">Récupérez vos PDF corrigés (<code>_fixed.pdf</code>, sans collision de nom) et rapports optionnels. Les originaux sont archivés.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="figure-frame">
+      <div class="window-bar">
+        <div class="window-dots"><span class="w-dot w-red"></span><span class="w-dot w-yel"></span><span class="w-dot w-grn"></span></div>
+        <div class="window-title">PrintGuard Studio — Onglet Hotfolder : Configuration &amp; Historique</div>
+        <div style="width: 32px;"></div>
+      </div>
+      <img src="assets/screen_hotfolder.png" alt="PrintGuard Studio — Hotfolder" />
+      <div class="figure-caption"><strong>Figure 4 :</strong> Activation/pause du Hotfolder, accès Finder (<em>📥 Dépôt</em>, <em>📤 Sortie</em>, <em>🖥️ Icônes</em>), choix de la recette automatique, options de sortie et historique récent.</div>
+    </div>
+
+    <div class="two-col">
+      <div class="mini-box">
+        <h3>Traitement automatique &amp; archivage</h3>
+        <ul>
+          <li>Exécute la <strong>Recette</strong> configurée (par défaut : <em>Préparer pour Impression Offset</em>), puis re-contrôle avec le <strong>Profil</strong> choisi (par défaut : <em>Offset CMJN</em>).</li>
+          <li>Archive automatiquement l’original horodaté dans <code>hotfolder/Archives/</code> (aucun retraitement en boucle).</li>
+          <li>En cas de fichier corrompu : isolation dans <code>Sortie/Erreurs/</code> avec un fichier <code>_erreur.txt</code> explicatif.</li>
+        </ul>
+      </div>
+      <div class="mini-box">
+        <h3>Options dans l’onglet Hotfolder</h3>
+        <ul>
+          <li>Interrupteur <strong>Actif</strong> pour mettre en pause ou reprendre.</li>
+          <li>Cases : <strong>Rapport HTML</strong>, <strong>PDF annoté</strong>, <strong>Ouvrir Acrobat</strong> et <strong>Notifications</strong> macOS.</li>
+          <li>Historique des <strong>50 derniers traitements</strong> avec bouton <strong>Effacer</strong>.</li>
+          <li><em>Sécurité :</em> le Hotfolder reste en attente tant que le Mac n’est pas déverrouillé par code PIN.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== SECTIONS 7, 8, 9 & 10 ==================== -->
+  <section class="page-break">
+    <h1 class="doc-section"><span class="sec-num">7</span> Rapports de contrôle et fichiers générés</h1>
+    <p>Toutes les sorties produites par le Studio, Acrobat ou le Hotfolder sont regroupées dans <strong><code>PrintGuard - Sortie</code></strong> (<code>~/Library/Application Support/PrintGuardPro/hotfolder/Sortie/</code>) :</p>
+    <ul>
+      <li><strong><code>&lt;nom&gt;_fixed.pdf</code> :</strong> PDF corrigé par une Liste d’Actions (déduplication automatique <code>_2</code>, <code>_3</code>… si le fichier existe déjà).</li>
+      <li><strong><code>&lt;nom&gt;_edited.pdf</code> :</strong> PDF dont la <code>TrimBox</code> et la <code>BleedBox</code> ont été modifiées manuellement en mm.</li>
+      <li><strong><code>&lt;nom&gt;_preflight_annotated.pdf</code> :</strong> PDF annoté natif Acrobat — chaque anomalie est placée aux coordonnées exactes dans le panneau <em>Commentaires</em> d’Acrobat.</li>
+      <li><strong><code>&lt;nom&gt;_preflight_report.html</code> :</strong> rapport HTML complet prêt à imprimer ou enregistrer en PDF depuis le navigateur (<kbd>Cmd</kbd>+<kbd>P</kbd>).</li>
+    </ul>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">8</span> Gestion du code PIN, sécurité et mises à jour</h1>
+    <div class="two-col">
+      <div class="mini-box">
+        <h3>Code PIN &amp; verrouillage</h3>
+        <ul>
+          <li><strong>Modifier le PIN :</strong> relancez <code>set_pin.command</code>. L’activation précédente est révoquée et le service redémarre aussitôt.</li>
+          <li><strong>Verrouiller manuellement :</strong> dans le Studio, menu <strong>Exporter ▾ → 🔒 Verrouiller ce Mac</strong>.</li>
+        </ul>
+      </div>
+      <div class="mini-box">
+        <h3>Mises à jour GitHub</h3>
+        <ul>
+          <li>Dépôt : <code>github.com/varendrack/pdfguardpro</code> (vérification auto au lancement, cache 1 h, ou manuelle via <strong>Exporter ▾ → 🔄 Vérifier les mises à jour</strong>).</li>
+          <li><strong>Téléchargement :</strong> <strong>⬇️ Télécharger et ouvrir le .dmg</strong> place l’image dans <code>~/Library/Application Support/PrintGuardPro/updates/</code> et l’ouvre.</li>
+          <li><em>Rappel sécurité :</em> après <code>install.command</code> depuis un <code>.dmg</code>, relancez <code>set_pin.command</code>.</li>
+        </ul>
+      </div>
+    </div>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">9</span> Désinstallation</h1>
+    <p>Montez le <code>.dmg</code> et double-cliquez sur <strong><code>uninstall.command</code></strong> pour supprimer proprement le service <code>com.printguardpro.engine</code>, le script <code>PrintGuardPro.js</code>, les raccourcis Bureau et le dossier <code>~/Library/Application Support/PrintGuardPro/</code>. Redémarrez Acrobat (<kbd>Cmd</kbd>+<kbd>Q</kbd>) : le logiciel Adobe retrouve exactement son état d’origine.</p>
+
+    <h1 class="doc-section section-spacer"><span class="sec-num">10</span> Dépannage et emplacements techniques</h1>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 36%;">Symptôme</th>
+          <th style="width: 64%;">Cause probable et solution</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Menu absent dans Acrobat</strong></td><td>Quittez Acrobat (<kbd>Cmd</kbd>+<kbd>Q</kbd>) et rouvrez-le. Vérifiez <em>Modules externes (Extensions)</em> ou <em>Édition</em>, et la présence de <code>PrintGuardPro.js</code>.</td></tr>
+        <tr><td><strong>Erreur <code>NotAllowedError</code></strong></td><td>Dans Acrobat, ouvrez <em>Préférences → Sécurité (renforcée)</em> et autorisez <code>http://127.0.0.1</code>.</td></tr>
+        <tr><td><strong>Moteur hors ligne (47821)</strong></td><td>Lancez <code>start_studio.command</code> ou <code>install.command</code>. Consultez <code>engine.err.log</code> en cas d’échec.</td></tr>
+        <tr><td><strong>Dossier protégé par macOS (TCC)</strong></td><td>Importez le PDF par glisser-déposer dans PrintGuard Studio ou déposez-le dans <code>PrintGuard - Dépôt</code>.</td></tr>
+        <tr><td><strong>Raccourcis Bureau disparus</strong></td><td>Dans l’onglet <em>Hotfolder</em> du Studio, cliquez sur <strong>🖥️ Icônes</strong> (ou relancez <code>install.command</code>).</td></tr>
+        <tr><td><strong>PIN oublié ou blocage temporaire</strong></td><td>Relancez <code>set_pin.command</code> pour redéfinir le PIN ; après 5 échecs, attendez la fin du compte à rebours affiché.</td></tr>
+      </tbody>
+    </table>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 36%;">Élément système</th>
+          <th style="width: 64%;">Emplacement sur macOS</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Application &amp; environnement Python</td><td><code>~/Library/Application Support/PrintGuardPro/app/</code> et <code>venv/</code></td></tr>
+        <tr><td>Code PIN (haché) &amp; activation</td><td><code>.../app/engine/pin_config.json</code> et <code>~/Library/Application Support/PrintGuardPro/activation.json</code></td></tr>
+        <tr><td>Hotfolders &amp; mises à jour <code>.dmg</code></td><td><code>~/Library/Application Support/PrintGuardPro/hotfolder/</code> et <code>updates/</code></td></tr>
+        <tr><td>Raccourcis Bureau</td><td><code>~/Desktop/PrintGuard - Dépôt</code> et <code>~/Desktop/PrintGuard - Sortie</code></td></tr>
+        <tr><td>Service LaunchAgent &amp; journaux</td><td><code>~/Library/LaunchAgents/com.printguardpro.engine.plist</code> · <code>engine.log</code> / <code>engine.err.log</code></td></tr>
+        <tr><td>Bridge Adobe Acrobat Pro</td><td><code>~/Library/Application Support/Adobe/Acrobat/DC/JavaScripts/PrintGuardPro.js</code></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+</body>
+</html>

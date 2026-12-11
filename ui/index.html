@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrintGuard Studio — Contrôle Prépresse</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-badge">PG</div>
+        <div>
+          <div class="brand-title">PrintGuard Studio</div>
+          <div class="brand-sub"><span id="app-version-label">v1.2.1</span> · <span id="app-mode-label">Acrobat Pro 26.1</span></div>
+        </div>
+      </div>
+
+      <div class="file-controls">
+        <button id="btn-browse" class="btn btn-ghost" title="Choisir un fichier PDF sur ce Mac">📂 Ouvrir</button>
+        <label class="btn btn-ghost upload-btn" title="Importer un PDF depuis le navigateur">
+          ⬆️ Importer
+          <input id="file-upload" type="file" accept="application/pdf,.pdf" hidden />
+        </label>
+        <span id="active-file-label" class="file-pill">Aucun fichier</span>
+      </div>
+    </div>
+
+    <nav class="stepper" aria-label="Progression du flux prépresse">
+      <span id="step-1" class="step-pill active"><i class="step-num">1</i> Charger</span>
+      <span class="step-sep">›</span>
+      <span id="step-2" class="step-pill"><i class="step-num">2</i> Contrôler</span>
+      <span class="step-sep">›</span>
+      <span id="step-3" class="step-pill"><i class="step-num">3</i> Valider</span>
+    </nav>
+
+    <div class="topbar-right">
+      <button id="btn-update-badge" class="btn update-pill hidden" title="Une nouvelle version est disponible sur GitHub">⬆️ Mise à jour</button>
+      <span id="sync-status" class="sync-pill">Prêt</span>
+      <button id="btn-open-acrobat" class="btn btn-primary" disabled>↗️ Ouvrir dans Acrobat</button>
+
+      <div class="dropdown">
+        <button id="btn-export-menu" class="btn btn-secondary" aria-expanded="false" aria-haspopup="true">Exporter ▾</button>
+        <div id="export-menu" class="dropdown-menu hidden" role="menu">
+          <button id="btn-annotate-acrobat" class="dropdown-item" disabled role="menuitem">💬 Annoter &amp; Ouvrir dans Acrobat</button>
+          <button id="btn-html-report" class="dropdown-item" disabled role="menuitem">📄 Rapport HTML imprimable</button>
+          <button id="btn-reveal-finder" class="dropdown-item" disabled role="menuitem">📂 Afficher dans le Finder</button>
+          <div class="dropdown-divider"></div>
+          <button id="btn-check-updates" class="dropdown-item" role="menuitem">🔄 Vérifier les mises à jour</button>
+          <button id="btn-lock-app" class="dropdown-item danger-item" role="menuitem">🔒 Verrouiller ce Mac</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT SIDEBAR -->
+    <aside class="panel panel-left">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="preflight" role="tab">Contrôle</button>
+        <button class="tab" data-tab="actions" role="tab">Actions</button>
+        <button class="tab" data-tab="hotfolder" role="tab">Hotfolder</button>
+        <button class="tab" data-tab="assets" role="tab">Encres</button>
+      </div>
+
+      <!-- TAB: PREFLIGHT -->
+      <section id="tab-preflight" class="tab-content active">
+        <div class="control-row">
+          <select id="profile-select" aria-label="Profil de contrôle"></select>
+          <button id="btn-run-preflight" class="btn btn-primary" disabled title="Relancer le contrôle">Contrôler</button>
+        </div>
+
+        <div id="verdict-banner" class="verdict-card hidden">
+          <div class="verdict-top">
+            <div>
+              <div id="verdict-title" class="verdict-title">—</div>
+              <div id="verdict-sub" class="verdict-sub">—</div>
+            </div>
+            <div class="verdict-counts">
+              <span class="count-pill err"><strong id="sum-errors">0</strong> err.</span>
+              <span class="count-pill warn"><strong id="sum-warnings">0</strong> alert.</span>
+            </div>
+          </div>
+          <button id="btn-verdict-fix" class="btn btn-fix full-width hidden">⚡ Corriger automatiquement (Offset)</button>
+        </div>
+
+        <div class="filter-bar">
+          <div class="filter-row">
+            <button class="chip active" data-filter="all">Tout</button>
+            <button class="chip" data-filter="error">Erreurs</button>
+            <button class="chip" data-filter="warning">Alertes</button>
+          </div>
+          <label class="scope-toggle" title="Limiter la liste aux anomalies de la page affichée">
+            <input type="checkbox" id="chk-current-page-only" /> Page active
+          </label>
+        </div>
+
+        <div id="issues-list" class="scroll-list">
+          <div class="empty-hint">Ouvrez un PDF ou lancez le contrôle depuis Acrobat Pro.</div>
+        </div>
+      </section>
+
+      <!-- TAB: ACTIONS -->
+      <section id="tab-actions" class="tab-content">
+        <div class="section-caption">Recettes en 1 clic (enregistré dans <code>PrintGuard - Sortie</code>)</div>
+        <div id="action-cards-list" class="action-cards-list"></div>
+        <div id="action-logs" class="action-logs hidden"></div>
+
+        <details class="disclosure">
+          <summary>Composer une liste d’actions personnalisée</summary>
+          <div class="disclosure-body">
+            <div class="row-gap">
+              <select id="step-catalog-select" class="flex-1" aria-label="Étape d'action"></select>
+              <button id="btn-add-step" class="btn btn-secondary">+ Ajouter</button>
+            </div>
+            <div id="builder-steps" class="builder-steps"></div>
+            <div class="row-gap">
+              <input id="custom-action-name" type="text" placeholder="Nom de votre recette..." class="input flex-1" />
+              <button id="btn-save-action-list" class="btn btn-secondary" title="Enregistrer">💾</button>
+              <button id="btn-clear-builder" class="btn btn-ghost" title="Vider">✕</button>
+            </div>
+            <button id="btn-run-custom-steps" class="btn btn-primary full-width" disabled>▶ Exécuter les étapes</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- TAB: HOTFOLDER -->
+      <section id="tab-hotfolder" class="tab-content">
+        <div class="hf-card">
+          <div class="row-between">
+            <div class="hf-status-row">
+              <span id="hf-status-dot" class="hf-status-dot"></span>
+              <div>
+                <div id="hf-status-title" class="hf-status-title">Hotfolder actif</div>
+                <div id="hf-status-sub" class="muted-text">Surveillance automatique du Bureau</div>
+              </div>
+            </div>
+            <label class="toggle" title="Activer ou mettre en pause le traitement automatique">
+              <input type="checkbox" id="chk-hotfolder-enabled" checked /> Actif
+            </label>
+          </div>
+          <div class="hf-btn-row">
+            <button id="btn-hf-open-in" class="btn btn-secondary btn-compact flex-1" title="Ouvrir le dossier de dépôt dans le Finder">📥 Dépôt</button>
+            <button id="btn-hf-open-out" class="btn btn-secondary btn-compact flex-1" title="Ouvrir le dossier de sortie dans le Finder">📤 Sortie</button>
+            <button id="btn-hf-setup-desktop" class="btn btn-ghost btn-compact" title="Créer / réparer les icônes sur le Bureau">🖥️ Icônes</button>
+          </div>
+          <div id="hf-desktop-warn" class="hf-warn hidden"></div>
+        </div>
+
+        <div class="hf-card">
+          <div class="section-caption" style="margin-bottom:2px;">Traitement automatique</div>
+          <label class="hf-field">
+            <span>Recette appliquée à l’arrivée</span>
+            <select id="hf-action-list"></select>
+          </label>
+          <label class="hf-field">
+            <span>Profil de re-contrôle</span>
+            <select id="hf-profile"></select>
+          </label>
+          <div class="hf-options">
+            <label class="toggle"><input type="checkbox" id="hf-opt-html" /> Rapport HTML</label>
+            <label class="toggle"><input type="checkbox" id="hf-opt-annotated" /> PDF annoté</label>
+            <label class="toggle"><input type="checkbox" id="hf-opt-acrobat" /> <span id="hf-opt-acrobat-label">Ouvrir Acrobat</span></label>
+            <label class="toggle"><input type="checkbox" id="hf-opt-notify" checked /> Notifications</label>
+          </div>
+        </div>
+
+        <div class="row-between">
+          <div class="section-caption" style="margin:0;">Historique récent</div>
+          <button id="btn-hf-clear-history" class="btn btn-ghost btn-compact">Effacer</button>
+        </div>
+        <div id="hf-history-list" class="scroll-list">
+          <div class="empty-hint">Déposez un PDF dans « PrintGuard - Dépôt » sur votre Bureau.</div>
+        </div>
+      </section>
+
+      <!-- TAB: ENCRES & POLICES -->
+      <section id="tab-assets" class="tab-content">
+        <div class="section-caption">Tons directs / Pantone</div>
+        <div id="spots-list" class="asset-list"><div class="empty-hint">Aucun ton direct détecté.</div></div>
+        <div class="section-caption" style="margin-top:8px;">Polices du document</div>
+        <div id="fonts-list" class="asset-list"><div class="empty-hint">Aucune police analysée.</div></div>
+      </section>
+    </aside>
+
+    <!-- CENTER CANVAS -->
+    <section class="canvas-area" id="drop-zone">
+      <div class="canvas-top-legend">
+        <span><i class="dot dot-trim"></i> TrimBox</span>
+        <span><i class="dot dot-bleed"></i> BleedBox</span>
+        <span><i class="dot dot-media"></i> MediaBox</span>
+        <span><i class="dot dot-err"></i> Anomalie</span>
+        <span class="kbd-hint">Raccourcis : ←/→ page · 0 ajuster · B boîtes · T encrage</span>
+      </div>
+
+      <div class="viewport" id="viewport">
+        <div id="empty-canvas" class="empty-canvas">
+          <div class="empty-card">
+            <div class="empty-icon">📄</div>
+            <h2>Glissez-déposez un PDF ici</h2>
+            <p>Ou déposez vos PDF dans <strong>PrintGuard - Dépôt</strong> sur le Bureau, ou lancez <strong>Modules externes / Extensions → PrintGuard Pro</strong> depuis Acrobat Pro 26.1.</p>
+          </div>
+        </div>
+        <div id="page-stage" class="page-stage hidden">
+          <img id="page-img" alt="Aperçu PDF" />
+          <svg id="page-overlay" xmlns="http://www.w3.org/2000/svg"></svg>
+          <div id="page-render-loader" class="page-render-loader hidden" role="status" aria-live="polite">
+            <span class="mini-spinner"></span>
+            <span id="page-render-label">Rendu de la page…</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- PHASE-SPECIFIC OPERATION LOADER -->
+      <div id="operation-loader" class="op-loader-overlay hidden" role="status" aria-live="polite">
+        <div id="op-loader-card" class="op-loader-card" data-phase="analyze">
+          <div id="op-loader-visual" class="op-loader-visual" data-phase="analyze"></div>
+          <div id="op-loader-phase-badge" class="op-loader-badge">Analyse prépresse</div>
+          <h3 id="op-loader-title" class="op-loader-title">Analyse en cours…</h3>
+          <p id="op-loader-detail" class="op-loader-detail">Veuillez patienter…</p>
+          <div class="op-progress-wrap">
+            <div class="op-progress-track">
+              <div id="op-progress-fill" class="op-progress-fill" style="width:0%"></div>
+            </div>
+            <div class="op-progress-meta">
+              <span id="op-progress-percent">0%</span>
+              <span id="op-progress-elapsed">00:00</span>
+            </div>
+          </div>
+          <ol id="op-loader-steps" class="op-loader-steps"></ol>
+        </div>
+      </div>
+
+      <!-- FLOATING FITTS'S LAW CONTROL DOCK -->
+      <div class="floating-dock">
+        <div class="dock-group">
+          <button id="btn-prev-page" class="btn btn-icon" disabled title="Page précédente (←)">◀</button>
+          <span id="page-indicator" class="dock-label">Page — / —</span>
+          <button id="btn-next-page" class="btn btn-icon" disabled title="Page suivante (→)">▶</button>
+        </div>
+
+        <div class="dock-sep"></div>
+
+        <div class="dock-group">
+          <button id="btn-zoom-out" class="btn btn-icon" title="Zoom arrière (-)">−</button>
+          <span id="zoom-label" class="dock-label">100%</span>
+          <button id="btn-zoom-in" class="btn btn-icon" title="Zoom avant (+)">+</button>
+          <button id="btn-zoom-fit" class="btn btn-ghost btn-compact" disabled title="Ajuster à l'écran (0)">Ajuster</button>
+        </div>
+
+        <div class="dock-sep"></div>
+
+        <div class="dock-group toggles">
+          <label class="toggle"><input type="checkbox" id="chk-boxes" checked /> Boîtes</label>
+          <label class="toggle"><input type="checkbox" id="chk-issues" checked /> Anomalies</label>
+          <label class="toggle"><input type="checkbox" id="chk-objects" /> Objets</label>
+          <label class="toggle"><input type="checkbox" id="chk-tac" /> TAC</label>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT INSPECTOR -->
+    <aside class="panel panel-right">
+      <div class="inspector-section">
+        <div class="section-caption">Page &amp; Encrage (TAC)</div>
+        <div class="inspector-card">
+          <div class="tac-header">
+            <span>Encrage maximal</span>
+            <strong id="tac-max-label">—</strong>
+          </div>
+          <div class="tac-gauge" title="Seuil recommandé : 300%">
+            <div id="tac-bar-fill" class="tac-bar-fill" style="width:0%"></div>
+            <div class="tac-threshold" title="Limite 300%"></div>
+          </div>
+          <div id="page-tac-card" class="tac-meta-grid">
+            <div class="empty-hint">—</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector-section">
+        <div class="section-caption">Boîtes PDF (mm)</div>
+        <div id="page-boxes-summary" class="inspector-card">
+          <div class="empty-hint">—</div>
+        </div>
+        <details class="disclosure" style="margin-top:8px;">
+          <summary>Ajuster les boîtes manuellement</summary>
+          <div class="disclosure-body">
+            <div class="grid-2">
+              <label>Trim X (mm)<input id="box-x0" type="number" step="0.5" class="input" /></label>
+              <label>Trim Y (mm)<input id="box-y0" type="number" step="0.5" class="input" /></label>
+              <label>Largeur (mm)<input id="box-w" type="number" step="0.5" class="input" /></label>
+              <label>Hauteur (mm)<input id="box-h" type="number" step="0.5" class="input" /></label>
+            </div>
+            <label style="margin-top:8px;display:block;font-size:11px;color:var(--muted);">Marge fond perdu (mm)
+              <input id="box-bleed" type="number" step="0.5" value="3.0" class="input" style="margin-top:4px;" />
+            </label>
+            <button id="btn-apply-boxes" class="btn btn-secondary full-width" style="margin-top:8px;" disabled>✂️ Appliquer sur cette page</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="inspector-section">
+        <div class="section-caption">Objet sélectionné</div>
+        <div id="selected-object-box" class="inspector-card">
+          <div class="empty-hint">Cliquez sur un élément de la page (ou activez « Objets ») pour voir ses propriétés.</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- UPDATE MODAL -->
+  <div id="update-modal" class="lock-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="upd-title">
+    <div class="lock-card update-card">
+      <div class="brand" style="margin-bottom:12px;">
+        <div class="brand-badge">PG</div>
+        <div>
+          <div id="upd-title" class="brand-title" style="font-size:16px;">Mise à jour PrintGuard Pro</div>
+          <div id="upd-release-meta" class="brand-sub">GitHub Releases · varendrack/pdfguardpro</div>
+        </div>
+      </div>
+
+      <div class="update-versions">
+        <span class="ver-pill">Actuelle : <strong id="upd-current-ver">v1.2.1</strong></span>
+        <span class="ver-arrow">→</span>
+        <span class="ver-pill is-new">Disponible : <strong id="upd-latest-ver">—</strong></span>
+      </div>
+
+      <div id="upd-notes" class="update-notes"></div>
+
+      <div id="upd-pin-notice" class="update-pin-notice">
+        ℹ️ <strong>Rappel sécurité :</strong> les paquets <code>.dmg</code> sont livrés sans code PIN. Après avoir lancé <code>install.command</code>, l’administrateur devra réinitialiser le PIN avec <code>set_pin.command</code>.
+      </div>
+
+      <div class="update-actions">
+        <button id="btn-update-download" class="btn btn-primary flex-1">⬇️ Télécharger et ouvrir le .dmg</button>
+        <button id="btn-update-github" class="btn btn-secondary">🌐 Voir sur GitHub</button>
+        <button id="btn-update-close" class="btn btn-ghost">Plus tard</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PIN ACTIVATION MODAL -->
+  <div id="pin-lock-overlay" class="lock-overlay hidden">
+    <div class="lock-card">
+      <div class="brand" style="justify-content:center;margin-bottom:16px;">
+        <div class="brand-badge">PG</div>
+        <div>
+          <div class="brand-title" style="font-size:17px;">PrintGuard Pro</div>
+          <div id="pin-lock-subtitle" class="brand-sub">Activation requise sur ce poste</div>
+        </div>
+      </div>
+
+      <div id="pin-unconfigured-box" class="hidden">
+        <div id="pin-unconfigured-cli">
+          <p class="lock-desc">Aucun code PIN d'activation n'est encore configuré.</p>
+          <p class="lock-desc">Double-cliquez sur <strong><code>set_pin.command</code></strong> dans le dossier du projet pour définir votre code PIN secret localement, puis cliquez ci-dessous.</p>
+          <button id="btn-recheck-pin" class="btn btn-primary full-width">🔄 Vérifier à nouveau</button>
+        </div>
+
+        <form id="pin-setup-form" class="hidden">
+          <p id="pin-setup-desc" class="lock-desc">Premier lancement : créez votre code PIN secret pour protéger et activer PrintGuard Pro sur ce poste.</p>
+          <input id="pin-setup-input" type="password" inputmode="numeric" autocomplete="off" placeholder="Nouveau code PIN (4 à 32 caractères)" class="input" style="font-size:15px;padding:10px;text-align:center;letter-spacing:2px;margin-bottom:8px;" />
+          <input id="pin-setup-confirm" type="password" inputmode="numeric" autocomplete="off" placeholder="Confirmez le code PIN" class="input" style="font-size:15px;padding:10px;text-align:center;letter-spacing:2px;" />
+          <div id="pin-setup-error" class="lock-error hidden"></div>
+          <button id="btn-setup-pin" type="submit" class="btn btn-primary full-width" style="margin-top:12px;padding:10px;">🔐 Créer le code PIN et activer</button>
+        </form>
+      </div>
+
+      <form id="pin-unlock-form" class="hidden">
+        <p id="pin-unlock-desc" class="lock-desc">Saisissez votre code PIN pour activer PrintGuard Pro sur ce poste (lié à l'identifiant matériel de la machine).</p>
+        <input id="pin-input" type="password" inputmode="numeric" autocomplete="off" placeholder="Code PIN (4 à 32 caractères)" class="input" style="font-size:15px;padding:10px;text-align:center;letter-spacing:2px;" />
+        <div id="pin-error" class="lock-error hidden"></div>
+        <button id="btn-unlock-pin" type="submit" class="btn btn-primary full-width" style="margin-top:12px;padding:10px;">🔓 Activer sur ce poste</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
