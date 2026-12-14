@@ -831,7 +831,7 @@ class TestPrintGuardPro(unittest.TestCase):
     def test_update_api_endpoints(self) -> None:
         client = server.app.test_client()
         r_health = client.get("/api/health").get_json()
-        self.assertEqual(r_health["version"], "1.2.1")
+        self.assertEqual(r_health["version"], "1.3.0")
         self.assertEqual(r_health["github_repo"], "varendrack/pdfguardpro")
 
         # Mock update available in server.UPDATER
@@ -1349,6 +1349,48 @@ class TestPrintGuardPro(unittest.TestCase):
         self.assertEqual(upd_acro.check_for_updates(force=True)["dmg_name"], "PrintGuardPro-1.3.0.dmg")
         self.assertEqual(upd_std.check_for_updates(force=True)["dmg_name"], "PrintGuardPro-1.3.0-Standalone.dmg")
 
+    def test_updater_selects_macos_standalone_by_architecture(self) -> None:
+        release_payload_arch = (
+            200,
+            {
+                "tag_name": "v1.4.0",
+                "name": "v1.4.0",
+                "body": "Multi-arch macOS",
+                "html_url": "https://github.com/varendrack/pdfguardpro/releases/tag/v1.4.0",
+                "assets": [
+                    {
+                        "name": "PrintGuardPro-1.4.0.dmg",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.4.0/PrintGuardPro-1.4.0.dmg",
+                    },
+                    {
+                        "name": "PrintGuardPro-1.4.0-Standalone-arm64.dmg",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.4.0/PrintGuardPro-1.4.0-Standalone-arm64.dmg",
+                    },
+                    {
+                        "name": "PrintGuardPro-1.4.0-Standalone.dmg",
+                        "browser_download_url": "https://github.com/varendrack/pdfguardpro/releases/download/v1.4.0/PrintGuardPro-1.4.0-Standalone.dmg",
+                    },
+                ],
+            },
+        )
+        upd_arm = UpdateManager(
+            current_version="1.3.0",
+            github_repo="varendrack/pdfguardpro",
+            prefer_standalone=True,
+            target_platform="macos",
+            fetch_json_fn=lambda u, t=8: release_payload_arch,
+        )
+        with patch("engine.updater.platform.machine", return_value="arm64"):
+            self.assertEqual(
+                upd_arm.check_for_updates(force=True)["dmg_name"],
+                "PrintGuardPro-1.4.0-Standalone-arm64.dmg",
+            )
+        with patch("engine.updater.platform.machine", return_value="x86_64"):
+            self.assertEqual(
+                upd_arm.check_for_updates(force=True)["dmg_name"],
+                "PrintGuardPro-1.4.0-Standalone.dmg",
+            )
+
     def test_hotfolder_file_lock_prevents_concurrent_watchers(self) -> None:
         hf_root = self.work / "shared_hf"
         hf1 = HotfolderManager(
@@ -1488,6 +1530,229 @@ class TestPrintGuardPro(unittest.TestCase):
         fake_edge = self.work / "msedge.exe"
         fake_edge.write_bytes(b"MZ")
         self.assertEqual(windows_app.find_browser_app_exe([self.work / "missing.exe", fake_edge]), fake_edge)
+
+    def test_vector_mirror_and_stretch_bleed_zero_seam_exact_cmyk(self) -> None:
+        from engine.pdf_analyzer import MM_TO_PT, inspect_page_objects, page_display_matrix
+
+        # Create a CMYK PDF mimicking a brochure page with a slanted terracotta tab on the right edge
+        # and a CMYK image in the center (left/top/bottom edges remain white).
+        src_pdf = self.work / "slanted_tab_cmyk.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=420, height=595)
+        shape = p.new_shape()
+        shape.draw_polyline(
+            [
+                fitz.Point(360, 260),
+                fitz.Point(420, 245),
+                fitz.Point(420, 345),
+                fitz.Point(360, 330),
+            ]
+        )
+        shape.finish(color=None, fill=(0.05, 0.68, 0.78, 0.02), closePath=True)
+        shape.commit()
+
+        cmyk_img = Image.new("CMYK", (150, 150), (40, 20, 10, 5))
+        ibuf = io.BytesIO()
+        cmyk_img.save(ibuf, format="JPEG", quality=95)
+        p.insert_image(fitz.Rect(80, 100, 200, 220), stream=ibuf.getvalue())
+        doc.save(str(src_pdf))
+        doc.close()
+
+        for mode, recipe_id in (("mirror", "add_3mm_bleed_only"), ("stretch", "add_3mm_bleed_stretch")):
+            out_pdf = self.work / f"out_{mode}.pdf"
+            run_action_list(src_pdf, steps=BUILTIN_ACTION_LISTS[recipe_id]["steps"], output_path=out_pdf)
+
+            d_out = fitz.open(str(out_pdf))
+            p_out = d_out[0]
+            # 100% vector bleed: must NOT inject any new raster JPEG image (only the original 1 image xref exists)
+            self.assertEqual(len(p_out.get_images(full=True)), 1)
+
+            trim_disp = p_out.trimbox * page_display_matrix(p_out)
+            bleed_pt = 3.0 * MM_TO_PT
+
+            for dpi in (72, 96, 130, 300):
+                pix = p_out.get_pixmap(dpi=dpi, alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, 3)
+                y_mid = int(round(((trim_disp.y0 + 295.0) * dpi) / 72.0))
+                x_trim = int(round((trim_disp.x1 * dpi) / 72.0))
+
+                # Interior orange pixel (inside trim), seam pixel, and bleed pixel (2 mm outside trim)
+                interior = arr[y_mid, x_trim - max(4, int(round(3 * dpi / 72.0)))]
+                bleed_px = arr[y_mid, x_trim + max(2, int(round(4 * dpi / 72.0)))]
+                row_across_seam = arr[y_mid, x_trim - 4 : x_trim + max(3, int(round(6 * dpi / 72.0)))]
+                max_diff = int(np.abs(row_across_seam.astype(int) - interior.astype(int)).max())
+                self.assertEqual(
+                    max_diff,
+                    0,
+                    f"Seam or color drift detected in {mode} at {dpi} DPI: interior={interior}, bleed={bleed_px}, max_diff={max_diff}",
+                )
+
+                # In stretch mode, verify the bleed extends straight horizontally at the top corner (y=247..248)
+                if mode == "stretch":
+                    y_top_corner = int(round(((trim_disp.y0 + 247.0) * dpi) / 72.0))
+                    self.assertEqual(arr[y_top_corner, x_trim + max(2, int(round(5 * dpi / 72.0)))].tolist(), interior.tolist())
+
+                # White edges (left, top, bottom) remain purely white outside TrimBox
+                x_left_bleed = int(round(((trim_disp.x0 - bleed_pt * 0.5) * dpi) / 72.0))
+                self.assertEqual(arr[y_mid, x_left_bleed].tolist(), [255, 255, 255])
+
+            d_out.close()
+
+            post = analyze_pdf(out_pdf, BUILTIN_PROFILES["offset_cmyk_300"])
+            self.assertEqual(post["pages"][0]["counts"]["images"], 1)
+            codes = {i["code"] for i in post["issues"]}
+            self.assertNotIn("INSUFFICIENT_BLEEDBOX", codes)
+            self.assertNotIn("ELEMENT_STOPS_AT_TRIM", codes)
+            self.assertNotIn("NON_PROPORTIONAL_SCALE", codes)
+            objs = inspect_page_objects(out_pdf, 1)
+            self.assertEqual(sum(1 for o in objs if o["type"] == "image"), 1)
+
+        # Also verify rotated 90 deg page with edge artwork in DISPLAY right edge
+        rot_src = self.work / "rot90_bleed_src.pdf"
+        dr = fitz.open()
+        pr = dr.new_page(width=595, height=420)
+        pr.set_rotation(90)
+        sh = pr.new_shape()
+        sh.draw_rect(fitz.Rect(360, 250, 420, 350) * pr.derotation_matrix)
+        sh.finish(color=None, fill=(0.05, 0.68, 0.78, 0.02))
+        sh.commit()
+        dr.save(str(rot_src))
+        dr.close()
+
+        rot_out = self.work / "rot90_bleed_out.pdf"
+        run_action_list(rot_src, steps=BUILTIN_ACTION_LISTS["add_3mm_bleed_only"]["steps"], output_path=rot_out)
+        dro = fitz.open(str(rot_out))
+        pro = dro[0]
+        t_disp = pro.trimbox * page_display_matrix(pro)
+        pix_r = pro.get_pixmap(dpi=144, alpha=False)
+        arr_r = np.frombuffer(pix_r.samples, dtype=np.uint8).reshape(pix_r.h, pix_r.w, 3)
+        y_r = int(round((t_disp.y0 + 300.0) * 144.0 / 72.0))
+        x_r = int(round(t_disp.x1 * 144.0 / 72.0))
+        self.assertEqual(arr_r[y_r, x_r - 8].tolist(), arr_r[y_r, x_r].tolist())
+        self.assertEqual(arr_r[y_r, x_r - 8].tolist(), arr_r[y_r, x_r + 8].tolist())
+        self.assertNotEqual(arr_r[y_r, x_r - 8].tolist(), [255, 255, 255])
+        dro.close()
+
+    def test_bleed_follows_slanted_vanishing_lines(self) -> None:
+        from engine.pdf_analyzer import page_display_matrix
+
+        # 1. Expanding slanted tab on the right edge (default mirror mode must follow vanishing lines, NOT shrink)
+        src_exp = self.work / "expanding_tab.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=420, height=595)
+        sh = p.new_shape()
+        sh.draw_polyline(
+            [
+                fitz.Point(340, 265),
+                fitz.Point(420, 245),
+                fitz.Point(420, 345),
+                fitz.Point(340, 325),
+            ]
+        )
+        sh.finish(color=None, fill=(0.05, 0.68, 0.78, 0.02), closePath=True)
+        sh.commit()
+        doc.save(str(src_exp))
+        doc.close()
+
+        out_exp = self.work / "expanding_tab_bleed.pdf"
+        run_action_list(src_exp, steps=BUILTIN_ACTION_LISTS["add_3mm_bleed_only"]["steps"], output_path=out_exp)
+        d_exp = fitz.open(str(out_exp))
+        p_exp = d_exp[0]
+        t_disp = p_exp.trimbox * page_display_matrix(p_exp)
+        pix = p_exp.get_pixmap(dpi=300, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, 3)
+
+        # Measure orange height at trim edge vs +8 pt into bleed (slope 0.25 each side -> grows from 100pt to 104pt)
+        px_trim = int(round(t_disp.x1 * 300.0 / 72.0))
+        px_bleed = int(round((t_disp.x1 + 8.0) * 300.0 / 72.0))
+        ys_trim = np.where((arr[:, px_trim, 0] > 200) & (arr[:, px_trim, 1] < 140))[0]
+        ys_bleed = np.where((arr[:, px_bleed, 0] > 200) & (arr[:, px_bleed, 1] < 140))[0]
+        h_trim_pt = (ys_trim.max() - ys_trim.min()) * 72.0 / 300.0
+        h_bleed_pt = (ys_bleed.max() - ys_bleed.min()) * 72.0 / 300.0
+        self.assertGreater(h_bleed_pt, h_trim_pt + 2.5)
+        self.assertLessEqual(abs(h_bleed_pt - 104.0), 1.0)
+        d_exp.close()
+
+        # 2. Shrinking slanted tab on white background: must keep shrinking with zero mirror halo outside
+        src_shr = self.work / "shrinking_tab.pdf"
+        doc2 = fitz.open()
+        p2 = doc2.new_page(width=420, height=595)
+        sh2 = p2.new_shape()
+        sh2.draw_polyline(
+            [
+                fitz.Point(340, 225),
+                fitz.Point(420, 245),
+                fitz.Point(420, 345),
+                fitz.Point(340, 365),
+            ]
+        )
+        sh2.finish(color=None, fill=(0.05, 0.68, 0.78, 0.02), closePath=True)
+        sh2.commit()
+        doc2.save(str(src_shr))
+        doc2.close()
+
+        out_shr = self.work / "shrinking_tab_bleed.pdf"
+        run_action_list(src_shr, steps=BUILTIN_ACTION_LISTS["add_3mm_bleed_only"]["steps"], output_path=out_shr)
+        d_shr = fitz.open(str(out_shr))
+        p_shr = d_shr[0]
+        t_shr = p_shr.trimbox * page_display_matrix(p_shr)
+        pix2 = p_shr.get_pixmap(dpi=300, alpha=False)
+        arr2 = np.frombuffer(pix2.samples, dtype=np.uint8).reshape(pix2.h, pix2.w, 3)
+
+        px2_bleed = int(round((t_shr.x1 + 8.0) * 300.0 / 72.0))
+        ys2_bleed = np.where((arr2[:, px2_bleed, 0] > 200) & (arr2[:, px2_bleed, 1] < 140))[0]
+        h2_bleed_pt = (ys2_bleed.max() - ys2_bleed.min()) * 72.0 / 300.0
+        self.assertLess(h2_bleed_pt, 97.5)
+        self.assertLessEqual(abs(h2_bleed_pt - 96.0), 1.0)
+        # Pixels just above (y=244) and below (y=346) the shrunk tab must stay pure white
+        y_above = int(round((t_shr.y0 + 244.0) * 300.0 / 72.0))
+        y_below = int(round((t_shr.y0 + 346.0) * 300.0 / 72.0))
+        self.assertEqual(arr2[y_above, px2_bleed].tolist(), [255, 255, 255])
+        self.assertEqual(arr2[y_below, px2_bleed].tolist(), [255, 255, 255])
+        d_shr.close()
+
+        # 3. Slanted shapes on left, top, and bottom edges
+        src_all = self.work / "all_edges_slanted.pdf"
+        doc3 = fitz.open()
+        p3 = doc3.new_page(width=420, height=595)
+        for pts in (
+            # Left edge expanding outward (slope 0.25 each side: height 80 at x=0 -> 84 at x=-8)
+            [fitz.Point(80, 220), fitz.Point(0, 200), fitz.Point(0, 280), fitz.Point(80, 260)],
+            # Top edge expanding outward (width 80 at y=0 -> 84 at y=-8)
+            [fitz.Point(180, 80), fitz.Point(160, 0), fitz.Point(240, 0), fitz.Point(220, 80)],
+            # Bottom edge expanding outward (width 80 at y=595 -> 84 at y=603)
+            [fitz.Point(180, 515), fitz.Point(160, 595), fitz.Point(240, 595), fitz.Point(220, 515)],
+        ):
+            s3 = p3.new_shape()
+            s3.draw_polyline(pts)
+            s3.finish(color=None, fill=(0.1, 0.7, 0.6, 0.0), closePath=True)
+            s3.commit()
+        doc3.save(str(src_all))
+        doc3.close()
+
+        out_all = self.work / "all_edges_slanted_bleed.pdf"
+        run_action_list(src_all, steps=BUILTIN_ACTION_LISTS["add_3mm_bleed_only"]["steps"], output_path=out_all)
+        da = fitz.open(str(out_all))
+        pa = da[0]
+        ta = pa.trimbox * page_display_matrix(pa)
+        pix3 = pa.get_pixmap(dpi=300, alpha=False)
+        arr3 = np.frombuffer(pix3.samples, dtype=np.uint8).reshape(pix3.h, pix3.w, 3)
+
+        # Left bleed at -8pt: y in [198..282] -> height ~ 84pt
+        px_l = int(round((ta.x0 - 8.0) * 300.0 / 72.0))
+        ys_l = np.where((arr3[:, px_l, 0] > 180) & (arr3[:, px_l, 1] < 140))[0]
+        self.assertGreater((ys_l.max() - ys_l.min()) * 72.0 / 300.0, 82.5)
+
+        # Top bleed at -8pt: x in [158..242] -> width ~ 84pt
+        py_t = int(round((ta.y0 - 8.0) * 300.0 / 72.0))
+        xs_t = np.where((arr3[py_t, :, 0] > 180) & (arr3[py_t, :, 1] < 140))[0]
+        self.assertGreater((xs_t.max() - xs_t.min()) * 72.0 / 300.0, 82.5)
+
+        # Bottom bleed at +8pt: x in [158..242] -> width ~ 84pt
+        py_b = int(round((ta.y1 + 8.0) * 300.0 / 72.0))
+        xs_b = np.where((arr3[py_b, :, 0] > 180) & (arr3[py_b, :, 1] < 140))[0]
+        self.assertGreater((xs_b.max() - xs_b.min()) * 72.0 / 300.0, 82.5)
+        da.close()
 
 
 if __name__ == "__main__":

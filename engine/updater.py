@@ -6,6 +6,7 @@ using Python stdlib only, caches results, and downloads verified .dmg assets.
 from __future__ import annotations
 
 import json
+import platform
 import re
 import ssl
 import subprocess
@@ -290,10 +291,35 @@ class UpdateManager:
 
                 if dmg_candidates:
                     if self.prefer_standalone:
-                        selected_asset = next(
-                            (a for a in dmg_candidates if "standalone" in str(a.get("name") or "").lower()),
-                            dmg_candidates[0],
-                        )
+                        standalone_dmgs = [
+                            a for a in dmg_candidates if "standalone" in str(a.get("name") or "").lower()
+                        ]
+                        if standalone_dmgs:
+                            machine = platform.machine().lower()
+                            is_arm = machine in ("arm64", "aarch64")
+                            arch_tokens = ("arm64", "aarch64") if is_arm else ("x86_64", "intel", "amd64")
+                            other_tokens = ("x86_64", "intel", "amd64") if is_arm else ("arm64", "aarch64")
+                            selected_asset = (
+                                next(
+                                    (
+                                        a
+                                        for a in standalone_dmgs
+                                        if any(tok in str(a.get("name") or "").lower() for tok in arch_tokens)
+                                    ),
+                                    None,
+                                )
+                                or next(
+                                    (
+                                        a
+                                        for a in standalone_dmgs
+                                        if not any(tok in str(a.get("name") or "").lower() for tok in other_tokens)
+                                    ),
+                                    None,
+                                )
+                                or standalone_dmgs[0]
+                            )
+                        else:
+                            selected_asset = dmg_candidates[0]
                     else:
                         selected_asset = next(
                             (a for a in dmg_candidates if "standalone" not in str(a.get("name") or "").lower()),

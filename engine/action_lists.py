@@ -67,9 +67,17 @@ BUILTIN_ACTION_LISTS: Dict[str, Dict[str, Any]] = {
     "add_3mm_bleed_only": {
         "id": "add_3mm_bleed_only",
         "name": "Ajouter fond perdu 3 mm (Miroir bords)",
-        "description": "Ajoute 3 mm de fond perdu autour du format fini par extension miroir et met à jour TrimBox & BleedBox.",
+        "description": "Ajoute 3 mm de fond perdu vectoriel (effet miroir + prolongation automatique des formes biseautées selon leurs axes de fuite) et met à jour TrimBox & BleedBox.",
         "steps": [
-            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0}},
+            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0, "mode": "mirror"}},
+        ],
+    },
+    "add_3mm_bleed_stretch": {
+        "id": "add_3mm_bleed_stretch",
+        "name": "Ajouter fond perdu 3 mm (Étirement bords)",
+        "description": "Prolonge les bords de la TrimBox sur 3 mm par étirement vectoriel (idéal pour formes en biseau et onglets près du bord).",
+        "steps": [
+            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0, "mode": "stretch"}},
         ],
     },
     "add_crop_marks_only": {
@@ -134,9 +142,9 @@ ACTION_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "action": "add_bleed_mirror",
-        "label": "Générer fond perdu (Miroir)",
-        "description": "Étend les bords de la TrimBox par effet miroir dans la BleedBox.",
-        "default_params": {"bleed_mm": 3.0, "only_if_missing": False},
+        "label": "Générer fond perdu (Miroir / Étirement)",
+        "description": "Étend les bords de la TrimBox en vectoriel dans la BleedBox en prolongeant les formes biseautées selon leurs axes de fuite.",
+        "default_params": {"bleed_mm": 3.0, "only_if_missing": False, "mode": "mirror", "follow_tangents": True},
     },
     {
         "action": "add_crop_marks",
@@ -416,11 +424,478 @@ def _step_set_page_boxes(doc: fitz.Document, params: Dict[str, Any]) -> str:
     return f"TrimBox & BleedBox ({params.get('bleed_mm', 3.0)} mm) normalisées sur {doc.page_count} page(s)."
 
 
+def _detect_active_bleed_edges(
+    src: fitz.Page,
+    trim_disp: fitz.Rect,
+    bleed_pt: float,
+) -> Tuple[bool, bool, bool, bool]:
+    """
+    Detect which edges of `trim_disp` contain non-white artwork near the trim line
+    so vector bleed strips are generated only where artwork touches the cut edge.
+    """
+    try:
+        pix = src.get_pixmap(dpi=72, clip=trim_disp, alpha=False)
+        if pix.width < 2 or pix.height < 2:
+            return (True, True, True, True)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        px_per_pt = pix.width / max(1.0, trim_disp.width)
+        band = max(2, int(round(min(bleed_pt, 2.0 * MM_TO_PT) * px_per_pt)))
+        band_x = min(band, max(1, pix.width // 4))
+        band_y = min(band, max(1, pix.height // 4))
+
+        need_left = bool(np.min(arr[:, :band_x, :]) < 252)
+        need_right = bool(np.min(arr[:, -band_x:, :]) < 252)
+        need_top = bool(np.min(arr[:band_y, :, :]) < 252)
+        need_bottom = bool(np.min(arr[-band_y:, :, :]) < 252)
+        return (need_left, need_right, need_top, need_bottom)
+    except Exception:
+        return (True, True, True, True)
+
+
+def _normalize_drawing_segments(
+    items: List[Any],
+) -> List[Tuple[fitz.Point, fitz.Point, fitz.Point, fitz.Point]]:
+    """
+    Convert PyMuPDF drawing `items` into oriented segments `(p0, p1, tang_start, tang_end)`.
+    """
+    segs: List[Tuple[fitz.Point, fitz.Point, fitz.Point, fitz.Point]] = []
+    for item in items:
+        if not item:
+            continue
+        kind = item[0]
+        if kind == "l" and len(item) >= 3:
+            p0, p1 = fitz.Point(item[1]), fitz.Point(item[2])
+            v = p1 - p0
+            if abs(v) > 1e-4:
+                segs.append((p0, p1, v, v))
+        elif kind == "c" and len(item) >= 5:
+            p0, p1, p2, p3 = (
+                fitz.Point(item[1]),
+                fitz.Point(item[2]),
+                fitz.Point(item[3]),
+                fitz.Point(item[4]),
+            )
+            t0 = p1 - p0
+            if abs(t0) <= 1e-4:
+                t0 = p2 - p0
+            if abs(t0) <= 1e-4:
+                t0 = p3 - p0
+            t1 = p3 - p2
+            if abs(t1) <= 1e-4:
+                t1 = p3 - p1
+            if abs(t1) <= 1e-4:
+                t1 = p3 - p0
+            if abs(t0) > 1e-4 and abs(t1) > 1e-4:
+                segs.append((p0, p3, t0, t1))
+        elif kind == "re" and len(item) >= 2:
+            r = fitz.Rect(item[1])
+            pts = [
+                fitz.Point(r.x0, r.y0),
+                fitz.Point(r.x1, r.y0),
+                fitz.Point(r.x1, r.y1),
+                fitz.Point(r.x0, r.y1),
+            ]
+            for idx in range(4):
+                a, b = pts[idx], pts[(idx + 1) % 4]
+                v = b - a
+                if abs(v) > 1e-4:
+                    segs.append((a, b, v, v))
+        elif kind == "qu" and len(item) >= 2:
+            q = fitz.Quad(item[1])
+            pts = [q.ul, q.ur, q.lr, q.ll]
+            for idx in range(4):
+                a, b = pts[idx], pts[(idx + 1) % 4]
+                v = b - a
+                if abs(v) > 1e-4:
+                    segs.append((a, b, v, v))
+    return segs
+
+
+def _sample_trim_rgb(
+    arr: np.ndarray,
+    trim_target: fitz.Rect,
+    x_fitz: float,
+    y_fitz: float,
+) -> Optional[Tuple[float, float, float]]:
+    """Sample normalized [0..1] RGB at `(x_fitz, y_fitz)` inside `arr` rendered on `trim_target`."""
+    h, w = arr.shape[:2]
+    if w <= 0 or h <= 0 or trim_target.width <= 0 or trim_target.height <= 0:
+        return None
+    px = int(round((x_fitz - trim_target.x0) * w / trim_target.width))
+    py = int(round((y_fitz - trim_target.y0) * h / trim_target.height))
+    if not (0 <= px < w and 0 <= py < h):
+        return None
+    rgb = arr[py, px]
+    return (float(rgb[0]) / 255.0, float(rgb[1]) / 255.0, float(rgb[2]) / 255.0)
+
+
+def _extract_edge_tangent_extensions(
+    page: fitz.Page,
+    trim_target: fitz.Rect,
+    bleed_pt: float,
+    new_h: float,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Detect filled vector shapes touching the TrimBox with non-zero edge slopes
+    (e.g. slanted tabs/ribbons) and return vanishing-line trapezoid definitions
+    in PDF bottom-up coordinates for each edge.
+    """
+    result: Dict[str, List[Dict[str, Any]]] = {"left": [], "right": [], "top": [], "bottom": []}
+    try:
+        pix = page.get_pixmap(dpi=72, clip=trim_target, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        drawings = page.get_drawings()
+    except Exception:
+        return result
+
+    tx0, ty0, tx1, ty1 = trim_target.x0, trim_target.y0, trim_target.x1, trim_target.y1
+    tol = 1.5
+    max_slope = 2.5
+
+    def _clamp_slope(val: float) -> float:
+        return max(-max_slope, min(max_slope, val))
+
+    for d in drawings:
+        fill = d.get("fill")
+        if fill is None or float(d.get("fill_opacity", 1.0)) <= 0.05:
+            continue
+        if len(fill) >= 3 and min(float(c) for c in fill[:3]) >= 0.97:
+            continue
+        fill_rgb = (float(fill[0]), float(fill[1]), float(fill[2]))
+
+        segs = _normalize_drawing_segments(d.get("items") or [])
+        if not segs:
+            continue
+
+        for edge in ("right", "left", "top", "bottom"):
+            hits: List[Tuple[float, float]] = []
+            for p0, p1, t0, t1 in segs:
+                if edge in ("right", "left"):
+                    x_edge = tx1 if edge == "right" else tx0
+                    is_right = edge == "right"
+                    # Arriving at edge from interior (or crossing outward)
+                    if (is_right and p0.x < x_edge - 0.25 and p1.x >= x_edge - tol) or (
+                        not is_right and p0.x > x_edge + 0.25 and p1.x <= x_edge + tol
+                    ):
+                        if (is_right and p1.x > x_edge + 0.05) or (not is_right and p1.x < x_edge - 0.05):
+                            denom = p1.x - p0.x
+                            if abs(denom) > 1e-4:
+                                frac = (x_edge - p0.x) / denom
+                                y_at = p0.y + frac * (p1.y - p0.y)
+                            else:
+                                y_at = p1.y
+                        else:
+                            y_at = p1.y
+                        if abs(t1.x) > 1e-4:
+                            hits.append((y_at, _clamp_slope(t1.y / t1.x)))
+                    # Leaving edge into interior
+                    elif (is_right and p1.x < x_edge - 0.25 and p0.x >= x_edge - tol) or (
+                        not is_right and p1.x > x_edge + 0.25 and p0.x <= x_edge + tol
+                    ):
+                        if (is_right and p0.x > x_edge + 0.05) or (not is_right and p0.x < x_edge - 0.05):
+                            denom = p1.x - p0.x
+                            if abs(denom) > 1e-4:
+                                frac = (x_edge - p0.x) / denom
+                                y_at = p0.y + frac * (p1.y - p0.y)
+                            else:
+                                y_at = p0.y
+                        else:
+                            y_at = p0.y
+                        if abs(t0.x) > 1e-4:
+                            hits.append((y_at, _clamp_slope(t0.y / t0.x)))
+                else:
+                    y_edge = ty0 if edge == "top" else ty1
+                    is_top = edge == "top"
+                    if (is_top and p0.y > y_edge + 0.25 and p1.y <= y_edge + tol) or (
+                        not is_top and p0.y < y_edge - 0.25 and p1.y >= y_edge - tol
+                    ):
+                        if (is_top and p1.y < y_edge - 0.05) or (not is_top and p1.y > y_edge + 0.05):
+                            denom = p1.y - p0.y
+                            if abs(denom) > 1e-4:
+                                frac = (y_edge - p0.y) / denom
+                                x_at = p0.x + frac * (p1.x - p0.x)
+                            else:
+                                x_at = p1.x
+                        else:
+                            x_at = p1.x
+                        if abs(t1.y) > 1e-4:
+                            hits.append((x_at, _clamp_slope(t1.x / t1.y)))
+                    elif (is_top and p1.y > y_edge + 0.25 and p0.y <= y_edge + tol) or (
+                        not is_top and p1.y < y_edge - 0.25 and p0.y >= y_edge - tol
+                    ):
+                        if (is_top and p0.y < y_edge - 0.05) or (not is_top and p0.y > y_edge + 0.05):
+                            denom = p1.y - p0.y
+                            if abs(denom) > 1e-4:
+                                frac = (y_edge - p0.y) / denom
+                                x_at = p0.x + frac * (p1.x - p0.x)
+                            else:
+                                x_at = p0.x
+                        else:
+                            x_at = p0.x
+                        if abs(t0.y) > 1e-4:
+                            hits.append((x_at, _clamp_slope(t0.x / t0.y)))
+
+            if len(hits) < 2:
+                continue
+            lo_pos, slope_lo_fitz = min(hits, key=lambda h: h[0])
+            hi_pos, slope_hi_fitz = max(hits, key=lambda h: h[0])
+            if (hi_pos - lo_pos) < 3.0:
+                continue
+            if abs(slope_lo_fitz) <= 0.015 and abs(slope_hi_fitz) <= 0.015:
+                continue
+
+            # Clamp span within TrimBox bounds
+            if edge in ("right", "left"):
+                lo_pos = max(ty0, lo_pos)
+                hi_pos = min(ty1, hi_pos)
+            else:
+                lo_pos = max(tx0, lo_pos)
+                hi_pos = min(tx1, hi_pos)
+            if (hi_pos - lo_pos) < 3.0:
+                continue
+
+            # Verify shape is actually the topmost visible artwork near the cut edge
+            visible = False
+            for frac in (0.25, 0.5, 0.75):
+                pos = lo_pos + (hi_pos - lo_pos) * frac
+                if edge == "right":
+                    rgb = _sample_trim_rgb(arr, trim_target, tx1 - 1.5, pos)
+                elif edge == "left":
+                    rgb = _sample_trim_rgb(arr, trim_target, tx0 + 1.5, pos)
+                elif edge == "top":
+                    rgb = _sample_trim_rgb(arr, trim_target, pos, ty0 + 1.5)
+                else:
+                    rgb = _sample_trim_rgb(arr, trim_target, pos, ty1 - 1.5)
+                if rgb is not None:
+                    diff = max(abs(rgb[c] - fill_rgb[c]) for c in range(3))
+                    if diff < 0.16:
+                        visible = True
+                        break
+            if not visible:
+                continue
+
+            # Check if adjacent pixels just outside both ends along the edge are white
+            adj_samples: List[Tuple[float, float, float]] = []
+            for probe_pos, in_bounds in (
+                (lo_pos - 2.5, lo_pos - 2.5 >= (ty0 + 0.5 if edge in ("right", "left") else tx0 + 0.5)),
+                (hi_pos + 2.5, hi_pos + 2.5 <= (ty1 - 0.5 if edge in ("right", "left") else tx1 - 0.5)),
+            ):
+                if not in_bounds:
+                    continue
+                if edge == "right":
+                    s_rgb = _sample_trim_rgb(arr, trim_target, tx1 - 1.0, probe_pos)
+                elif edge == "left":
+                    s_rgb = _sample_trim_rgb(arr, trim_target, tx0 + 1.0, probe_pos)
+                elif edge == "top":
+                    s_rgb = _sample_trim_rgb(arr, trim_target, probe_pos, ty0 + 1.0)
+                else:
+                    s_rgb = _sample_trim_rgb(arr, trim_target, probe_pos, ty1 - 1.0)
+                if s_rgb is not None:
+                    adj_samples.append(s_rgb)
+            on_white_bg = bool(adj_samples) and all(min(c) >= 0.96 for c in adj_samples)
+
+            # Convert fitz coords (y down) to PDF bottom-up coords (y up)
+            if edge in ("right", "left"):
+                # In fitz, lo_pos is TOP (smaller y), hi_pos is BOTTOM (larger y).
+                # In PDF, y_hi_pdf > y_lo_pdf and slope_pdf = -slope_fitz.
+                y_hi_pdf = new_h - lo_pos
+                y_lo_pdf = new_h - hi_pos
+                m_hi_pdf = -slope_lo_fitz
+                m_lo_pdf = -slope_hi_fitz
+                result[edge].append(
+                    {
+                        "lo": y_lo_pdf,
+                        "hi": y_hi_pdf,
+                        "m_lo": m_lo_pdf,
+                        "m_hi": m_hi_pdf,
+                        "on_white_bg": on_white_bg,
+                    }
+                )
+            else:
+                result[edge].append(
+                    {
+                        "lo": lo_pos,
+                        "hi": hi_pos,
+                        "m_lo": -slope_lo_fitz,
+                        "m_hi": -slope_hi_fitz,
+                        "on_white_bg": on_white_bg,
+                    }
+                )
+    return result
+
+
+def _subtract_intervals(
+    total_lo: float,
+    total_hi: float,
+    holes: List[Tuple[float, float]],
+) -> List[Tuple[float, float]]:
+    """Return sorted disjoint sub-intervals of `[total_lo, total_hi]` outside `holes`."""
+    if not holes:
+        return [(total_lo, total_hi)]
+    merged: List[Tuple[float, float]] = []
+    for lo, hi in sorted(holes):
+        a = max(total_lo, lo)
+        b = min(total_hi, hi)
+        if b - a <= 0.2:
+            continue
+        if merged and a <= merged[-1][1] + 0.1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    remaining: List[Tuple[float, float]] = []
+    cursor = total_lo
+    for a, b in merged:
+        if a - cursor > 0.2:
+            remaining.append((cursor, a))
+        cursor = max(cursor, b)
+    if total_hi - cursor > 0.2:
+        remaining.append((cursor, total_hi))
+    return remaining
+
+
+def _build_tangent_extension_op(
+    edge: str,
+    ext: Dict[str, Any],
+    trim_target: fitz.Rect,
+    bleed_pt: float,
+    eps: float,
+    new_h: float,
+    trim_form_name: str,
+) -> Optional[str]:
+    """
+    Build a PDF vector operator extending a slanted shape along its vanishing lines
+    into the bleed zone using the TrimBox Form XObject.
+    """
+    x0, x1 = trim_target.x0, trim_target.x1
+    y0, y1 = new_h - trim_target.y1, new_h - trim_target.y0
+    tw, th = trim_target.width, trim_target.height
+    b = bleed_pt
+    s = min(0.5, tw * 0.05, th * 0.05)
+    if s <= 0.01:
+        return None
+
+    lo = float(ext["lo"])
+    hi = float(ext["hi"])
+    m_lo = float(ext["m_lo"])
+    m_hi = float(ext["m_hi"])
+
+    if edge == "right":
+        src_lo_raw = lo - m_lo * s
+        src_hi_raw = hi - m_hi * s
+        span_s = src_hi_raw - src_lo_raw
+        if span_s <= 0.4:
+            return None
+        inset = min(1.0, span_s * 0.15)
+        src_lo = src_lo_raw + inset
+        src_hi = src_hi_raw - inset
+
+        p_in_hi = (x1 - eps, hi - m_hi * eps)
+        q_hi = (x1 + b, hi + m_hi * b)
+        q_lo = (x1 + b, lo + m_lo * b)
+        p_in_lo = (x1 - eps, lo - m_lo * eps)
+
+        dst_lo = min(p_in_lo[1], q_lo[1]) - 1.0
+        dst_hi = max(p_in_hi[1], q_hi[1]) + 1.0
+        kx = (b + eps) / s
+        ky = (dst_hi - dst_lo) / (src_hi - src_lo)
+        tx = x1 - eps - kx * (x1 - s)
+        ty = dst_lo - ky * src_lo
+        box_clip = f"{x1 - eps:.4f} {y0 - b:.4f} {b + eps:.4f} {(y1 - y0) + 2 * b:.4f} re W n"
+        pts = (p_in_hi, q_hi, q_lo, p_in_lo)
+
+    elif edge == "left":
+        src_lo_raw = lo + m_lo * s
+        src_hi_raw = hi + m_hi * s
+        span_s = src_hi_raw - src_lo_raw
+        if span_s <= 0.4:
+            return None
+        inset = min(1.0, span_s * 0.15)
+        src_lo = src_lo_raw + inset
+        src_hi = src_hi_raw - inset
+
+        p_in_hi = (x0 + eps, hi + m_hi * eps)
+        q_hi = (x0 - b, hi - m_hi * b)
+        q_lo = (x0 - b, lo - m_lo * b)
+        p_in_lo = (x0 + eps, lo + m_lo * eps)
+
+        dst_lo = min(p_in_lo[1], q_lo[1]) - 1.0
+        dst_hi = max(p_in_hi[1], q_hi[1]) + 1.0
+        kx = (b + eps) / s
+        ky = (dst_hi - dst_lo) / (src_hi - src_lo)
+        tx = x0 - b - kx * x0
+        ty = dst_lo - ky * src_lo
+        box_clip = f"{x0 - b:.4f} {y0 - b:.4f} {b + eps:.4f} {(y1 - y0) + 2 * b:.4f} re W n"
+        pts = (p_in_hi, q_hi, q_lo, p_in_lo)
+
+    elif edge == "top":
+        src_lo_raw = lo - m_lo * s
+        src_hi_raw = hi - m_hi * s
+        span_s = src_hi_raw - src_lo_raw
+        if span_s <= 0.4:
+            return None
+        inset = min(1.0, span_s * 0.15)
+        src_lo = src_lo_raw + inset
+        src_hi = src_hi_raw - inset
+
+        p_in_lo = (lo - m_lo * eps, y1 - eps)
+        q_lo = (lo + m_lo * b, y1 + b)
+        q_hi = (hi + m_hi * b, y1 + b)
+        p_in_hi = (hi - m_hi * eps, y1 - eps)
+
+        dst_lo = min(p_in_lo[0], q_lo[0]) - 1.0
+        dst_hi = max(p_in_hi[0], q_hi[0]) + 1.0
+        kx = (dst_hi - dst_lo) / (src_hi - src_lo)
+        ky = (b + eps) / s
+        tx = dst_lo - kx * src_lo
+        ty = y1 - eps - ky * (y1 - s)
+        box_clip = f"{x0 - b:.4f} {y1 - eps:.4f} {(x1 - x0) + 2 * b:.4f} {b + eps:.4f} re W n"
+        pts = (p_in_lo, q_lo, q_hi, p_in_hi)
+
+    else:  # bottom
+        src_lo_raw = lo + m_lo * s
+        src_hi_raw = hi + m_hi * s
+        span_s = src_hi_raw - src_lo_raw
+        if span_s <= 0.4:
+            return None
+        inset = min(1.0, span_s * 0.15)
+        src_lo = src_lo_raw + inset
+        src_hi = src_hi_raw - inset
+
+        p_in_lo = (lo + m_lo * eps, y0 + eps)
+        q_lo = (lo - m_lo * b, y0 - b)
+        q_hi = (hi - m_hi * b, y0 - b)
+        p_in_hi = (hi + m_hi * eps, y0 + eps)
+
+        dst_lo = min(p_in_lo[0], q_lo[0]) - 1.0
+        dst_hi = max(p_in_hi[0], q_hi[0]) + 1.0
+        kx = (dst_hi - dst_lo) / (src_hi - src_lo)
+        ky = (b + eps) / s
+        tx = dst_lo - kx * src_lo
+        ty = y0 - b - ky * y0
+        box_clip = f"{x0 - b:.4f} {y0 - b:.4f} {(x1 - x0) + 2 * b:.4f} {b + eps:.4f} re W n"
+        pts = (p_in_lo, q_lo, q_hi, p_in_hi)
+
+    poly = (
+        f"{pts[0][0]:.4f} {pts[0][1]:.4f} m "
+        f"{pts[1][0]:.4f} {pts[1][1]:.4f} l "
+        f"{pts[2][0]:.4f} {pts[2][1]:.4f} l "
+        f"{pts[3][0]:.4f} {pts[3][1]:.4f} l h W n"
+    )
+    return (
+        f"q {box_clip} {poly} "
+        f"{kx:.6f} 0 0 {ky:.6f} {tx:.4f} {ty:.4f} cm /{trim_form_name} Do Q"
+    )
+
+
 def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
     bleed_mm = float(params.get("bleed_mm", 3.0))
     bleed_pt = bleed_mm * MM_TO_PT
     margin_pt = max(float(params.get("margin_mm", 5.0)) * MM_TO_PT, bleed_pt + 2.0)
     only_if_missing = bool(params.get("only_if_missing", False))
+    follow_tangents = bool(params.get("follow_tangents", True))
+    mode = str(params.get("mode", "mirror")).strip().lower()
+    if mode not in ("mirror", "stretch"):
+        mode = "mirror"
 
     page_needs_bleed: List[bool] = []
     for i in range(doc.page_count):
@@ -471,10 +946,6 @@ def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
         new_h = src.rect.height + pad_t + pad_b
         page = out.new_page(width=new_w, height=new_h)
 
-        # Layer 1 (bottom): full source page preserving all crop marks & marks outside BleedBox
-        full_target = fitz.Rect(pad_l, pad_t, pad_l + src.rect.width, pad_t + src.rect.height)
-        page.show_pdf_page(full_target, doc, i, clip=src.rect)
-
         trim_target = fitz.Rect(
             trim_disp.x0 + pad_l,
             trim_disp.y0 + pad_t,
@@ -488,41 +959,208 @@ def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
             trim_target.y1 + bleed_pt,
         )
 
-        # Layer 2 (middle): mirrored bleed raster strictly inside BleedBox
-        pix = src.get_pixmap(dpi=300, clip=trim_disp, alpha=False)
-        pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        px_per_pt = pix.width / tw if tw > 0 else (300.0 / 72.0)
-        strip_px = max(4, int(round(bleed_pt * px_per_pt)))
-        strip_px = min(strip_px, pil_img.width // 2, pil_img.height // 2)
+        # Handle rotated source pages cleanly: PyMuPDF show_pdf_page requires unrotated
+        # clip coordinates and `rotate=-orig_rot` when `/Rotate != 0`.
+        orig_rot = int(src.rotation or 0) % 360
+        tmp_rot_doc: Optional[fitz.Document] = None
+        if orig_rot:
+            tmp_rot_doc = fitz.open()
+            tmp_rot_doc.insert_pdf(doc, from_page=i, to_page=i)
+            tmp_rot_doc[0].set_rotation(0)
+            src_for_show = tmp_rot_doc
+            src_page_idx = 0
+            derot_mat = src.derotation_matrix
+            clip_full = src.rect * derot_mat
+            clip_trim = trim_disp * derot_mat
+            show_rotate = -orig_rot
+        else:
+            src_for_show = doc
+            src_page_idx = i
+            clip_full = src.rect
+            clip_trim = trim_disp
+            show_rotate = 0
 
-        if strip_px >= 2:
-            left_strip = ImageOps.mirror(pil_img.crop((0, 0, strip_px, pil_img.height)))
-            right_strip = ImageOps.mirror(pil_img.crop((pil_img.width - strip_px, 0, pil_img.width, pil_img.height)))
-            top_strip = ImageOps.flip(pil_img.crop((0, 0, pil_img.width, strip_px)))
-            bot_strip = ImageOps.flip(pil_img.crop((0, pil_img.height - strip_px, pil_img.width, pil_img.height)))
+        try:
+            # Layer 1 (bottom, optional): preserve existing marks strictly outside BleedBox (e.g. crop marks)
+            has_outer_area = avail_l > 0.5 or avail_r > 0.5 or avail_t > 0.5 or avail_b > 0.5
+            if has_outer_area:
+                full_target = fitz.Rect(pad_l, pad_t, pad_l + src.rect.width, pad_t + src.rect.height)
+                page.show_pdf_page(full_target, src_for_show, src_page_idx, rotate=show_rotate, clip=clip_full)
+                outer_names = [x[1] for x in page.get_xobjects() if x[2] == 0]
+                if outer_names and page.get_contents():
+                    outer_name = outer_names[-1]
+                    bx0, bx1 = bleed_rect.x0, bleed_rect.x1
+                    by0, by1 = new_h - bleed_rect.y1, new_h - bleed_rect.y0
+                    outer_stream = (
+                        f"q\n"
+                        f"0 0 {new_w:.4f} {new_h:.4f} re\n"
+                        f"{bx0:.4f} {by0:.4f} {bx1 - bx0:.4f} {by1 - by0:.4f} re\n"
+                        f"W* n\n"
+                        f"/{outer_name} Do\n"
+                        f"Q\n"
+                    )
+                    out.update_stream(page.get_contents()[-1], outer_stream.encode("latin1"))
 
-            canvas = Image.new("RGB", (pil_img.width + 2 * strip_px, pil_img.height + 2 * strip_px), (255, 255, 255))
-            canvas.paste(left_strip, (0, strip_px))
-            canvas.paste(right_strip, (strip_px + pil_img.width, strip_px))
-            canvas.paste(top_strip, (strip_px, 0))
-            canvas.paste(bot_strip, (strip_px, strip_px + pil_img.height))
-            canvas.paste(ImageOps.flip(left_strip.crop((0, 0, strip_px, strip_px))), (0, 0))
-            canvas.paste(ImageOps.flip(right_strip.crop((0, 0, strip_px, strip_px))), (strip_px + pil_img.width, 0))
-            canvas.paste(ImageOps.flip(left_strip.crop((0, pil_img.height - strip_px, strip_px, pil_img.height))), (0, strip_px + pil_img.height))
-            canvas.paste(ImageOps.flip(right_strip.crop((0, pil_img.height - strip_px, strip_px, pil_img.height))), (strip_px + pil_img.width, strip_px + pil_img.height))
+            # Layer 3 (top): crisp vector TrimBox Form XObject (placed so PyMuPDF creates the XObject & content entry)
+            top_xobjs_before = {x[1] for x in page.get_xobjects() if x[2] == 0}
+            page.show_pdf_page(trim_target, src_for_show, src_page_idx, rotate=show_rotate, clip=clip_trim, overlay=True)
+            top_xobjs_after = [x[1] for x in page.get_xobjects() if x[2] == 0]
+            new_forms = [name for name in top_xobjs_after if name not in top_xobjs_before]
+            trim_form_name = new_forms[-1] if new_forms else (top_xobjs_after[-1] if top_xobjs_after else None)
+        finally:
+            if tmp_rot_doc is not None:
+                tmp_rot_doc.close()
 
-            buf = io.BytesIO()
-            canvas.convert("CMYK").save(buf, format="JPEG", quality=95)
-            page.insert_image(bleed_rect, stream=buf.getvalue(), overlay=True)
+        # Layer 2 (middle, strictly under TrimBox): 100% vector Form XObject bleed strips
+        need_l, need_r, need_t, need_b = _detect_active_bleed_edges(src, trim_disp, bleed_pt)
+        tangent_exts = (
+            _extract_edge_tangent_extensions(page, trim_target, bleed_pt, new_h)
+            if (follow_tangents and trim_form_name and (need_l or need_r or need_t or need_b))
+            else {"left": [], "right": [], "top": [], "bottom": []}
+        )
 
-        # Layer 3 (top): crisp vector artwork inside TrimBox
-        page.show_pdf_page(trim_target, doc, i, clip=trim_disp, overlay=True)
+        if trim_form_name and page.get_contents() and (need_l or need_r or need_t or need_b):
+            x0, x1 = trim_target.x0, trim_target.x1
+            y0, y1 = new_h - trim_target.y1, new_h - trim_target.y0
+            b = bleed_pt
+            eps = min(0.75, b * 0.25, tw * 0.1, th * 0.1)
+            bleed_ops: List[str] = ["/PGBleed BMC"]
+
+            def _edge_holes(edge_name: str) -> List[Tuple[float, float]]:
+                holes: List[Tuple[float, float]] = []
+                for ext in tangent_exts.get(edge_name, []):
+                    if ext.get("on_white_bg"):
+                        pad_lo = abs(float(ext.get("m_lo", 0.0))) * b + 1.5
+                        pad_hi = abs(float(ext.get("m_hi", 0.0))) * b + 1.5
+                        holes.append((float(ext["lo"]) - pad_lo, float(ext["hi"]) + pad_hi))
+                return holes
+
+            left_intervals = _subtract_intervals(y0, y1, _edge_holes("left")) if need_l else []
+            right_intervals = _subtract_intervals(y0, y1, _edge_holes("right")) if need_r else []
+            bottom_intervals = _subtract_intervals(x0, x1, _edge_holes("bottom")) if need_b else []
+            top_intervals = _subtract_intervals(x0, x1, _edge_holes("top")) if need_t else []
+
+            if mode == "stretch":
+                s = min(0.5, tw * 0.05, th * 0.05)
+                if s > 0.01:
+                    k = (b + eps) / s
+                    for a, c_end in left_intervals:
+                        tx = x0 - b - k * x0
+                        bleed_ops.append(
+                            f"q {x0 - b:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
+                            f"{k:.6f} 0 0 1 {tx:.4f} 0 cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in right_intervals:
+                        tx = x1 - eps - k * (x1 - s)
+                        bleed_ops.append(
+                            f"q {x1 - eps:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
+                            f"{k:.6f} 0 0 1 {tx:.4f} 0 cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in bottom_intervals:
+                        ty = y0 - b - k * y0
+                        bleed_ops.append(
+                            f"q {a:.4f} {y0 - b:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
+                            f"1 0 0 {k:.6f} 0 {ty:.4f} cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in top_intervals:
+                        ty = y1 - eps - k * (y1 - s)
+                        bleed_ops.append(
+                            f"q {a:.4f} {y1 - eps:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
+                            f"1 0 0 {k:.6f} 0 {ty:.4f} cm /{trim_form_name} Do Q"
+                        )
+                    # Active corners
+                    if need_b and need_l:
+                        bleed_ops.append(
+                            f"q {x0 - b:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                            f"{k:.6f} 0 0 {k:.6f} {x0 - b - k * x0:.4f} {y0 - b - k * y0:.4f} cm /{trim_form_name} Do Q"
+                        )
+                    if need_b and need_r:
+                        bleed_ops.append(
+                            f"q {x1 - eps:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                            f"{k:.6f} 0 0 {k:.6f} {x1 - eps - k * (x1 - s):.4f} {y0 - b - k * y0:.4f} cm /{trim_form_name} Do Q"
+                        )
+                    if need_t and need_l:
+                        bleed_ops.append(
+                            f"q {x0 - b:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                            f"{k:.6f} 0 0 {k:.6f} {x0 - b - k * x0:.4f} {y1 - eps - k * (y1 - s):.4f} cm /{trim_form_name} Do Q"
+                        )
+                    if need_t and need_r:
+                        bleed_ops.append(
+                            f"q {x1 - eps:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                            f"{k:.6f} 0 0 {k:.6f} {x1 - eps - k * (x1 - s):.4f} {y1 - eps - k * (y1 - s):.4f} cm /{trim_form_name} Do Q"
+                        )
+            else:
+                for a, c_end in left_intervals:
+                    bleed_ops.append(
+                        f"q {x0 - b:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
+                        f"-1 0 0 1 {2 * x0 + eps:.4f} 0 cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in right_intervals:
+                    bleed_ops.append(
+                        f"q {x1 - eps:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
+                        f"-1 0 0 1 {2 * x1 - eps:.4f} 0 cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in bottom_intervals:
+                    bleed_ops.append(
+                        f"q {a:.4f} {y0 - b:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
+                        f"1 0 0 -1 0 {2 * y0 + eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in top_intervals:
+                    bleed_ops.append(
+                        f"q {a:.4f} {y1 - eps:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
+                        f"1 0 0 -1 0 {2 * y1 - eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                # Active corners
+                if need_b and need_l:
+                    bleed_ops.append(
+                        f"q {x0 - b:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * x0 + eps:.4f} {2 * y0 + eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                if need_b and need_r:
+                    bleed_ops.append(
+                        f"q {x1 - eps:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * x1 - eps:.4f} {2 * y0 + eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                if need_t and need_l:
+                    bleed_ops.append(
+                        f"q {x0 - b:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * x0 + eps:.4f} {2 * y1 - eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                if need_t and need_r:
+                    bleed_ops.append(
+                        f"q {x1 - eps:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * x1 - eps:.4f} {2 * y1 - eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+
+            # Layer 2b: vanishing-line tangent extensions for slanted vector shapes
+            for edge_name in ("left", "right", "bottom", "top"):
+                for ext in tangent_exts.get(edge_name, []):
+                    op = _build_tangent_extension_op(
+                        edge_name,
+                        ext,
+                        trim_target,
+                        bleed_pt,
+                        eps,
+                        new_h,
+                        trim_form_name,
+                    )
+                    if op:
+                        bleed_ops.append(op)
+
+            bleed_ops.append("EMC")
+            if len(bleed_ops) > 2:
+                last_xref = page.get_contents()[-1]
+                orig_stream = out.xref_stream(last_xref).decode("latin1")
+                combined_stream = "\n".join(bleed_ops) + "\n" + orig_stream
+                out.update_stream(last_xref, combined_stream.encode("latin1"))
+
         page.set_trimbox(trim_target)
         page.set_bleedbox(bleed_rect)
         page.set_cropbox(page.mediabox)
 
     _replace_doc(doc, out)
-    return f"Fond perdu miroir ({bleed_mm} mm) généré sur {generated_count} page(s) ({preserved_count} préservée(s))."
+    mode_label = "étirement vectoriel" if mode == "stretch" else "miroir vectoriel"
+    return f"Fond perdu ({mode_label}, {bleed_mm} mm) généré sur {generated_count} page(s) ({preserved_count} préservée(s))."
 
 
 def _register_colorspace(doc: fitz.Document, owner_xref: int, cs_name: str, cs_xref: int) -> None:

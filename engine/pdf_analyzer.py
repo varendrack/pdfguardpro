@@ -482,21 +482,72 @@ def _extract_vector_entry(d: Dict[str, Any], page_num: int, idx_d: int) -> Dict[
     }
 
 
+def _is_strictly_outside_trim(rect: fitz.Rect, trimbox_disp: fitz.Rect, has_trimbox: bool) -> bool:
+    """Return True when `rect` lies strictly outside `trimbox_disp` (<= 1 pt overlap)."""
+    if not has_trimbox:
+        return False
+    inter = rect & trimbox_disp
+    return inter.is_empty or inter.width <= 1.0 or inter.height <= 1.0
+
+
+def _open_page_without_pgbleed(
+    doc: fitz.Document,
+    page: fitz.Page,
+    page_idx: int,
+) -> Tuple[fitz.Page, Optional[fitz.Document], bool]:
+    """
+    If `page` contains `/PGBleed BMC ... EMC` vector bleed strips, return a transient
+    single-page document copy with those strips removed so image/vector/text object
+    inspection does not duplicate or distort objects inside the TrimBox.
+    """
+    try:
+        raw_contents = page.read_contents()
+    except Exception:
+        return (page, None, False)
+    if b"/PGBleed BMC" not in raw_contents:
+        return (page, None, False)
+
+    tmp_doc = fitz.open()
+    try:
+        tmp_doc.insert_pdf(doc, from_page=page_idx, to_page=page_idx)
+        tp = tmp_doc[0]
+        for cx in tp.get_contents():
+            raw = tmp_doc.xref_stream(cx)
+            if b"/PGBleed BMC" in raw:
+                cleaned = re.sub(rb"/PGBleed BMC[\s\S]*?\bEMC\b", b"", raw)
+                tmp_doc.update_stream(cx, cleaned)
+        return (tp, tmp_doc, True)
+    except Exception:
+        tmp_doc.close()
+        return (page, None, True)
+
+
 def inspect_page_objects(file_path: str | Path, page_num: int) -> List[Dict[str, Any]]:
     """Extract clickable images, text spans (up to 250), and vectors (up to 250) for one page."""
     doc = fitz.open(str(file_path))
+    tmp_doc: Optional[fitz.Document] = None
     try:
         idx = max(0, min(doc.page_count - 1, page_num - 1))
         actual_page_num = idx + 1
         page = doc[idx]
+        box_presence = _parse_pdf_box_presence(doc, page)
+        trimbox_disp = page.trimbox * page_display_matrix(page)
+        has_trim = bool(box_presence["TrimBox"])
+
+        inspect_page, tmp_doc, _ = _open_page_without_pgbleed(doc, page, idx)
 
         images = [
             _extract_image_entry(img, actual_page_num, i)
-            for i, img in enumerate(page.get_image_info(xrefs=True))
+            for i, img in enumerate(inspect_page.get_image_info(xrefs=True))
+            if not _is_strictly_outside_trim(
+                fitz.Rect(img.get("bbox", (0, 0, 0, 0))),
+                trimbox_disp,
+                has_trim,
+            )
         ]
 
         texts: List[Dict[str, Any]] = []
-        text_dict = page.get_text("dict")
+        text_dict = inspect_page.get_text("dict")
         for blk in text_dict.get("blocks", []):
             if blk.get("type") != 0:
                 continue
@@ -528,10 +579,17 @@ def inspect_page_objects(file_path: str | Path, page_num: int) -> List[Dict[str,
 
         vectors = [
             _extract_vector_entry(d, actual_page_num, i)
-            for i, d in enumerate(page.get_drawings()[:250])
-        ]
+            for i, d in enumerate(inspect_page.get_drawings())
+            if not _is_strictly_outside_trim(
+                fitz.Rect(d.get("rect", (0, 0, 0, 0))),
+                trimbox_disp,
+                has_trim,
+            )
+        ][:250]
         return images + texts + vectors
     finally:
+        if tmp_doc is not None:
+            tmp_doc.close()
         doc.close()
 
 
@@ -731,11 +789,24 @@ def analyze_pdf(
                 fixable=False,
             )
 
+        # Extract images, text, and drawings from a /PGBleed-stripped view so bleed echoes
+        # never duplicate or distort objects inside the TrimBox.
+        inspect_page, tmp_bleed_doc, has_pgbleed = _open_page_without_pgbleed(doc, page, page_idx)
+        has_trim = bool(box_presence["TrimBox"])
+        try:
+            raw_img_infos = inspect_page.get_image_info(xrefs=True)
+            raw_text_dict = inspect_page.get_text("dict")
+            raw_drawings = inspect_page.get_drawings()
+        finally:
+            if tmp_bleed_doc is not None:
+                tmp_bleed_doc.close()
+
         # 3. Images & Effective DPI
         page_images: List[Dict[str, Any]] = []
-        img_infos = page.get_image_info(xrefs=True)
-        for idx_img, img in enumerate(img_infos):
+        for idx_img, img in enumerate(raw_img_infos):
             bbox = fitz.Rect(img.get("bbox", (0, 0, 0, 0)))
+            if _is_strictly_outside_trim(bbox, trimbox_disp, has_trim):
+                continue
             pw = int(img.get("width", 0))
             ph = int(img.get("height", 0))
             bpc = int(img.get("bpc", 8))
@@ -881,7 +952,7 @@ def analyze_pdf(
         # 5. Text spans & Objects
         page_texts: List[Dict[str, Any]] = []
         text_span_count = 0
-        text_dict = page.get_text("dict")
+        text_dict = raw_text_dict
         rich_black_flagged = 0
         rgb_text_flagged = 0
         tiny_text_flagged = 0
@@ -968,7 +1039,15 @@ def analyze_pdf(
         page_vectors: List[Dict[str, Any]] = []
         hairline_count = 0
         min_stroke_pt = float(rules.get("min_stroke_pt", 0.25))
-        drawings = page.get_drawings()
+        drawings = [
+            d
+            for d in raw_drawings
+            if not _is_strictly_outside_trim(
+                fitz.Rect(d.get("rect", (0, 0, 0, 0))),
+                trimbox_disp,
+                has_trim,
+            )
+        ]
         for idx_d, d in enumerate(drawings):
             rect = fitz.Rect(d.get("rect", (0, 0, 0, 0)))
             width_pt = d.get("width")
@@ -1071,35 +1150,41 @@ def analyze_pdf(
             )
 
         # 7. Bleed content check in display coordinates
+        has_generated_bleed = (
+            has_pgbleed
+            and box_presence["BleedBox"]
+            and (min_bleed_mm <= 0 or min_declared_bleed >= (min_bleed_mm - 0.1))
+        )
         trim_edge_tol = 2.0  # pt (~0.7 mm)
         near_trim_no_bleed = 0
-        for obj_list in (page_images, page_vectors):
-            for obj in obj_list:
-                b = fitz.Rect(obj["bbox_pt"])
-                touches_trim = (
-                    abs(b.x0 - trimbox_disp.x0) < trim_edge_tol
-                    or abs(b.x1 - trimbox_disp.x1) < trim_edge_tol
-                    or abs(b.y0 - trimbox_disp.y0) < trim_edge_tol
-                    or abs(b.y1 - trimbox_disp.y1) < trim_edge_tol
-                )
-                extends_beyond_trim = (
-                    b.x0 < trimbox_disp.x0 - 3.0
-                    or b.x1 > trimbox_disp.x1 + 3.0
-                    or b.y0 < trimbox_disp.y0 - 3.0
-                    or b.y1 > trimbox_disp.y1 + 3.0
-                )
-                if touches_trim and not extends_beyond_trim and near_trim_no_bleed < 3:
-                    near_trim_no_bleed += 1
-                    add_issue(
-                        "warning",
-                        "Fond perdu (Bleed)",
-                        "ELEMENT_STOPS_AT_TRIM",
-                        f"Page {page_num} : Un élément touche le bord de coupe (TrimBox) sans déborder dans le fond perdu.",
-                        page_num=page_num,
-                        bbox_pt=obj["bbox_pt"],
-                        fixable=True,
-                        suggested_action="add_bleed_mirror",
+        if not has_generated_bleed:
+            for obj_list in (page_images, page_vectors):
+                for obj in obj_list:
+                    b = fitz.Rect(obj["bbox_pt"])
+                    touches_trim = (
+                        abs(b.x0 - trimbox_disp.x0) < trim_edge_tol
+                        or abs(b.x1 - trimbox_disp.x1) < trim_edge_tol
+                        or abs(b.y0 - trimbox_disp.y0) < trim_edge_tol
+                        or abs(b.y1 - trimbox_disp.y1) < trim_edge_tol
                     )
+                    extends_beyond_trim = (
+                        b.x0 < trimbox_disp.x0 - 3.0
+                        or b.x1 > trimbox_disp.x1 + 3.0
+                        or b.y0 < trimbox_disp.y0 - 3.0
+                        or b.y1 > trimbox_disp.y1 + 3.0
+                    )
+                    if touches_trim and not extends_beyond_trim and near_trim_no_bleed < 3:
+                        near_trim_no_bleed += 1
+                        add_issue(
+                            "warning",
+                            "Fond perdu (Bleed)",
+                            "ELEMENT_STOPS_AT_TRIM",
+                            f"Page {page_num} : Un élément touche le bord de coupe (TrimBox) sans déborder dans le fond perdu.",
+                            page_num=page_num,
+                            bbox_pt=obj["bbox_pt"],
+                            fixable=True,
+                            suggested_action="add_bleed_mirror",
+                        )
 
         # 8. Total Area Coverage (TAC) — exclude registration marks outside BleedBox when declared
         tac_clip = None

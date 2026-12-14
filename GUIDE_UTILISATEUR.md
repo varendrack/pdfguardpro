@@ -2,7 +2,7 @@
   <img src="docs/assets/logo-printguard.svg" alt="PrintGuard Pro" width="128" />
 </p>
 
-<h1 align="center">Guide Utilisateur — PrintGuard Pro v1.2.1</h1>
+<h1 align="center">Guide Utilisateur — PrintGuard Pro v1.3.0</h1>
 
 <p align="center">
   <em>Version mise en page prête à imprimer ou diffuser : <a href="GUIDE_UTILISATEUR.pdf"><strong>GUIDE_UTILISATEUR.pdf</strong></a></em>
@@ -52,7 +52,7 @@ Il fonctionne également de manière autonome via son interface web locale **Pri
 
 ### Étape 1 — Monter le `.dmg` et lancer l’installation
 
-1. Téléchargez **`PrintGuardPro-1.2.1.dmg`** (depuis GitHub Releases ou fourni par votre administrateur) puis double-cliquez dessus pour monter le volume **`PrintGuard Pro 1.2.1`**.
+1. Téléchargez **`PrintGuardPro-1.3.0.dmg`** (depuis GitHub Releases ou fourni par votre administrateur) puis double-cliquez dessus pour monter le volume **`PrintGuard Pro 1.3.0`**.
 2. Dans la fenêtre du volume `.dmg` ouvert, double-cliquez sur **`install.command`**.
    > **Astuce macOS (Gatekeeper) :** si macOS bloque le premier lancement d’un fichier `.command`, faites un **clic droit → Ouvrir** sur le fichier, puis confirmez l’ouverture.
 3. L’installeur effectue automatiquement :

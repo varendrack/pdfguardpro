@@ -14,7 +14,7 @@ OLD_PLIST="$LAUNCH_AGENTS_DIR/com.pitstopopen.engine.plist"
 OLD_APP_DIR="$HOME/Library/Application Support/PitStopOpen"
 OLD_JS="$ACROBAT_JS_DIR/PitStopOpen.js"
 APP_VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$PROJECT_DIR/engine/__init__.py" | head -n 1)"
-APP_VERSION="${APP_VERSION:-1.2.1}"
+APP_VERSION="${APP_VERSION:-1.3.0}"
 
 echo "============================================================"
 echo "  Installation de PrintGuard Pro v$APP_VERSION"

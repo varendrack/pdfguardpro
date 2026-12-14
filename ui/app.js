@@ -2141,7 +2141,7 @@ async function checkForUpdates({ force = false, openModalIfAvailable = false, sh
 
 function openUpdateModal(info) {
   if (!info) return;
-  $("upd-current-ver").textContent = `v${info.current_version || "1.2.1"}`;
+  $("upd-current-ver").textContent = `v${info.current_version || "1.3.0"}`;
   $("upd-latest-ver").textContent = info.latest_version ? `v${info.latest_version}` : "—";
   const datePart = info.published_at ? ` · ${String(info.published_at).slice(0, 10)}` : "";
   $("upd-release-meta").textContent = `${info.release_name || "Nouvelle version"}${datePart}`;
