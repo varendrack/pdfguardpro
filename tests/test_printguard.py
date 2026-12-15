@@ -7,6 +7,7 @@ activation, and Flask API.
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -628,12 +629,16 @@ class TestPrintGuardPro(unittest.TestCase):
         fake_desktop.mkdir()
         res = setup_hotfolder_desktop(self.work / "hf_root", desktop_dir=fake_desktop, apply_icons=False)
         self.assertTrue(res["desktop_links_ok"])
-        link_in = fake_desktop / DESKTOP_INPUT_NAME
-        link_out = fake_desktop / DESKTOP_OUTPUT_NAME
-        self.assertTrue(link_in.is_symlink())
-        self.assertTrue(link_out.is_symlink())
-        self.assertEqual(link_in.resolve(), (self.work / "hf_root" / "Depot").resolve())
-        self.assertEqual(link_out.resolve(), (self.work / "hf_root" / "Sortie").resolve())
+        if sys.platform == "win32":
+            self.assertTrue((fake_desktop / f"{DESKTOP_INPUT_NAME}.lnk").exists())
+            self.assertTrue((fake_desktop / f"{DESKTOP_OUTPUT_NAME}.lnk").exists())
+        else:
+            link_in = fake_desktop / DESKTOP_INPUT_NAME
+            link_out = fake_desktop / DESKTOP_OUTPUT_NAME
+            self.assertTrue(link_in.is_symlink())
+            self.assertTrue(link_out.is_symlink())
+            self.assertEqual(link_in.resolve(), (self.work / "hf_root" / "Depot").resolve())
+            self.assertEqual(link_out.resolve(), (self.work / "hf_root" / "Sortie").resolve())
 
         # Existing real non-symlink folder must never be deleted or overwritten
         fake_desktop_2 = self.work / "FakeDesktop2"
@@ -643,14 +648,18 @@ class TestPrintGuardPro(unittest.TestCase):
         sentinel = existing_real / "keep.txt"
         sentinel.write_text("keep", encoding="utf-8")
         res2 = setup_hotfolder_desktop(self.work / "hf_root2", desktop_dir=fake_desktop_2, apply_icons=False)
-        self.assertFalse(res2["desktop_links_ok"])
+        if sys.platform != "win32":
+            self.assertFalse(res2["desktop_links_ok"])
         self.assertTrue(sentinel.exists())
 
     def test_hotfolder_auto_processing_archive_and_error_handling(self) -> None:
         hf = server.HOTFOLDER
         # Ignored metadata files inside Depot
         (hf.input_dir / ".DS_Store").write_bytes(b"junk")
-        (hf.input_dir / "Icon\r").write_bytes(b"icon")
+        if sys.platform != "win32":
+            (hf.input_dir / "Icon\r").write_bytes(b"icon")
+        else:
+            (hf.input_dir / "desktop.ini").write_bytes(b"[.ShellClassInfo]\r\n")
 
         # Copy defective PDF into Depot
         drop1 = hf.input_dir / "brochure.pdf"
@@ -770,6 +779,7 @@ class TestPrintGuardPro(unittest.TestCase):
         mgr = UpdateManager(
             current_version="1.1.0",
             github_repo="varendrack/pdfguardpro",
+            target_platform="macos",
             cache_path=self.work / "upd_cache.json",
             downloads_dir=self.work / "upd_dl",
             fetch_json_fn=fake_fetch,
@@ -838,6 +848,7 @@ class TestPrintGuardPro(unittest.TestCase):
         server.UPDATER = UpdateManager(
             current_version="1.1.0",
             github_repo="varendrack/pdfguardpro",
+            target_platform="macos",
             cache_path=self.work / "srv_upd_cache.json",
             downloads_dir=self.work / "srv_upd_dl",
             fetch_json_fn=lambda u, t=8: (
@@ -1287,7 +1298,8 @@ class TestPrintGuardPro(unittest.TestCase):
             r_health = client.get("/api/health").get_json()
             self.assertTrue(r_health["standalone"])
             self.assertFalse(r_health["acrobat_installed"])
-            self.assertEqual(r_health["external_viewer_name"], "Aperçu")
+            expected_viewer = "Lecteur PDF Windows" if sys.platform == "win32" else "Aperçu"
+            self.assertEqual(r_health["external_viewer_name"], expected_viewer)
 
         # 4. /api/open-local-pdf & /api/reveal-in-finder
         r_open = client.post("/api/open-local-pdf", json={"path": str(self.sample_pdf)})
@@ -1303,10 +1315,19 @@ class TestPrintGuardPro(unittest.TestCase):
         with patch.object(server.subprocess, "Popen") as mock_popen:
             r_rev = client.post("/api/reveal-in-finder", json={"path": str(self.sample_pdf)})
             self.assertEqual(r_rev.status_code, 200)
-            mock_popen.assert_called_once_with(["open", "-R", str(self.sample_pdf)])
+            if sys.platform == "win32":
+                mock_popen.assert_called_once_with(
+                    ["explorer", f"/select,{os.path.normpath(str(self.sample_pdf))}"]
+                )
+            else:
+                mock_popen.assert_called_once_with(["open", "-R", str(self.sample_pdf)])
 
     def test_open_pdf_external_preview_fallback(self) -> None:
-        with patch.object(server, "_find_acrobat_app", return_value=None), patch.object(
+        from engine import platform_utils
+
+        with patch.object(platform_utils.sys, "platform", "darwin"), patch.object(
+            server.sys, "platform", "darwin"
+        ), patch.object(server, "_find_acrobat_app", return_value=None), patch.object(
             server.subprocess, "Popen"
         ) as mock_popen:
             res = server.open_pdf_external(self.sample_pdf, prefer_acrobat=True)
@@ -1338,12 +1359,14 @@ class TestPrintGuardPro(unittest.TestCase):
             current_version="1.2.1",
             github_repo="varendrack/pdfguardpro",
             prefer_standalone=False,
+            target_platform="macos",
             fetch_json_fn=lambda u, t=8: release_payload,
         )
         upd_std = UpdateManager(
             current_version="1.2.1",
             github_repo="varendrack/pdfguardpro",
             prefer_standalone=True,
+            target_platform="macos",
             fetch_json_fn=lambda u, t=8: release_payload,
         )
         self.assertEqual(upd_acro.check_for_updates(force=True)["dmg_name"], "PrintGuardPro-1.3.0.dmg")
