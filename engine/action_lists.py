@@ -32,25 +32,27 @@ BUILTIN_ACTION_LISTS: Dict[str, Dict[str, Any]] = {
     "prepare_fogra51_coated": {
         "id": "prepare_fogra51_coated",
         "name": "Préparer Papier Couché — FOGRA51 (PSO Coated v3)",
-        "description": "Papier couché (ISO 12647-2) : fond perdu 3 mm, conversion CMJN FOGRA51 (PSO Coated v3), noir texte 100% K en surimpression, TAC ≤ 300%, OutputIntent FOGRA51 et suppression calques masqués.",
+        "description": "Papier couché (ISO 12647-2) : fond perdu 3 mm, traits de coupe (hirondelles), conversion CMJN FOGRA51 (PSO Coated v3), noir texte 100% K en surimpression, TAC ≤ 300%, OutputIntent FOGRA51 et suppression calques masqués.",
         "steps": [
-            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0, "margin_mm": 5.0, "only_if_missing": True}},
+            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0, "margin_mm": 10.0, "only_if_missing": True}},
             {"action": "convert_to_icc_profile", "params": {"profile": "FOGRA51", "convert_rgb": True, "convert_cmyk_images": True, "embed_output_intent": True}},
             {"action": "enforce_black_text", "params": {"threshold": 0.15}},
             {"action": "clamp_tac", "params": {"max_tac": 300.0}},
             {"action": "remove_hidden_layers", "params": {}},
+            {"action": "add_crop_marks", "params": {"offset_mm": 3.0, "length_mm": 5.0, "stroke_pt": 0.25, "margin_mm": 2.0, "registration_color": True, "only_if_missing": True}},
         ],
     },
     "prepare_fogra52_uncoated": {
         "id": "prepare_fogra52_uncoated",
         "name": "Préparer Papier Offset / Non couché — FOGRA52 (PSO Uncoated v3)",
-        "description": "Papier offset / non couché (ISO 12647-2) : fond perdu 3 mm, conversion CMJN FOGRA52 (PSO Uncoated v3), noir texte 100% K en surimpression, TAC ≤ 300%, OutputIntent FOGRA52 et suppression calques masqués.",
+        "description": "Papier offset / non couché (ISO 12647-2) : fond perdu 3 mm, traits de coupe (hirondelles), conversion CMJN FOGRA52 (PSO Uncoated v3), noir texte 100% K en surimpression, TAC ≤ 300%, OutputIntent FOGRA52 et suppression calques masqués.",
         "steps": [
-            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0, "margin_mm": 5.0, "only_if_missing": True}},
+            {"action": "add_bleed_mirror", "params": {"bleed_mm": 3.0, "margin_mm": 10.0, "only_if_missing": True}},
             {"action": "convert_to_icc_profile", "params": {"profile": "FOGRA52", "convert_rgb": True, "convert_cmyk_images": True, "embed_output_intent": True}},
             {"action": "enforce_black_text", "params": {"threshold": 0.15}},
             {"action": "clamp_tac", "params": {"max_tac": 300.0}},
             {"action": "remove_hidden_layers", "params": {}},
+            {"action": "add_crop_marks", "params": {"offset_mm": 3.0, "length_mm": 5.0, "stroke_pt": 0.25, "margin_mm": 2.0, "registration_color": True, "only_if_missing": True}},
         ],
     },
     "prepare_offset_print": {
@@ -478,6 +480,72 @@ def _detect_active_bleed_edges(
         return (need_left, need_right, need_top, need_bottom)
     except Exception:
         return (True, True, True, True)
+
+
+def _detect_edge_white_insets(
+    src: fitz.Page,
+    trim_disp: fitz.Rect,
+    max_inset_pt: float = 2.5,
+) -> Tuple[float, float, float, float]:
+    """
+    Detect sub-millimetre white micro-gaps along the TrimBox edges (typically
+    0.2–1.5 pt export/clipping borders on full-bleed artwork over an opaque
+    white background) so bleed generation starts cleanly inside the artwork.
+    """
+    try:
+        probe_pt = min(max_inset_pt + 1.0, trim_disp.width * 0.1, trim_disp.height * 0.1)
+        if probe_pt <= 0.2:
+            return (0.0, 0.0, 0.0, 0.0)
+
+        def _measure_strip(clip_rect: fitz.Rect, axis_mode: str) -> float:
+            pix = src.get_pixmap(dpi=300, clip=clip_rect, alpha=False)
+            if pix.width < 2 or pix.height < 2:
+                return 0.0
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+            nw = (arr[:, :, :3] < 248).any(axis=2)
+            if axis_mode in ("left", "right"):
+                ordered = nw if axis_mode == "left" else nw[:, ::-1]
+                counts = ordered.sum(axis=0)
+                edge_len = pix.height
+                px_per_pt = pix.width / max(1e-3, clip_rect.width)
+            else:
+                ordered = nw if axis_mode == "top" else nw[::-1, :]
+                counts = ordered.sum(axis=1)
+                edge_len = pix.width
+                px_per_pt = pix.height / max(1e-3, clip_rect.height)
+
+            threshold = max(2, int(edge_len * 0.005))
+            first_idx: Optional[int] = None
+            for idx, cnt in enumerate(counts):
+                if int(cnt) >= threshold:
+                    first_idx = idx
+                    break
+            if first_idx is None or first_idx == 0:
+                return 0.0
+            gap_pt = first_idx / px_per_pt
+            if 0.0 < gap_pt <= max_inset_pt:
+                return min(max_inset_pt + 0.5, gap_pt + 0.35)
+            return 0.0
+
+        inset_l = _measure_strip(
+            fitz.Rect(trim_disp.x0, trim_disp.y0, trim_disp.x0 + probe_pt, trim_disp.y1),
+            "left",
+        )
+        inset_r = _measure_strip(
+            fitz.Rect(trim_disp.x1 - probe_pt, trim_disp.y0, trim_disp.x1, trim_disp.y1),
+            "right",
+        )
+        inset_t = _measure_strip(
+            fitz.Rect(trim_disp.x0, trim_disp.y0, trim_disp.x1, trim_disp.y0 + probe_pt),
+            "top",
+        )
+        inset_b = _measure_strip(
+            fitz.Rect(trim_disp.x0, trim_disp.y1 - probe_pt, trim_disp.x1, trim_disp.y1),
+            "bottom",
+        )
+        return (inset_l, inset_r, inset_t, inset_b)
+    except Exception:
+        return (0.0, 0.0, 0.0, 0.0)
 
 
 def _normalize_drawing_segments(
@@ -1041,6 +1109,21 @@ def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
 
         # Layer 2 (middle, strictly under TrimBox): 100% vector Form XObject bleed strips
         need_l, need_r, need_t, need_b = _detect_active_bleed_edges(src, trim_disp, bleed_pt)
+        if need_l or need_r or need_t or need_b:
+            raw_dl, raw_dr, raw_dt, raw_db = _detect_edge_white_insets(src, trim_disp)
+        else:
+            raw_dl, raw_dr, raw_dt, raw_db = (0.0, 0.0, 0.0, 0.0)
+        d_l = raw_dl if need_l else 0.0
+        d_r = raw_dr if need_r else 0.0
+        d_t = raw_dt if need_t else 0.0
+        d_b = raw_db if need_b else 0.0
+        if d_l + d_r >= tw * 0.2:
+            d_l = 0.0
+            d_r = 0.0
+        if d_t + d_b >= th * 0.2:
+            d_t = 0.0
+            d_b = 0.0
+
         tangent_exts = (
             _extract_edge_tangent_extensions(page, trim_target, bleed_pt, new_h)
             if (follow_tangents and trim_form_name and (need_l or need_r or need_t or need_b))
@@ -1050,6 +1133,8 @@ def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
         if trim_form_name and page.get_contents() and (need_l or need_r or need_t or need_b):
             x0, x1 = trim_target.x0, trim_target.x1
             y0, y1 = new_h - trim_target.y1, new_h - trim_target.y0
+            sx0, sx1 = x0 + d_l, x1 - d_r
+            sy0, sy1 = y0 + d_b, y1 - d_t
             b = bleed_pt
             eps = min(0.75, b * 0.25, tw * 0.1, th * 0.1)
             bleed_ops: List[str] = ["/PGBleed BMC"]
@@ -1063,101 +1148,104 @@ def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
                         holes.append((float(ext["lo"]) - pad_lo, float(ext["hi"]) + pad_hi))
                 return holes
 
-            left_intervals = _subtract_intervals(y0, y1, _edge_holes("left")) if need_l else []
-            right_intervals = _subtract_intervals(y0, y1, _edge_holes("right")) if need_r else []
-            bottom_intervals = _subtract_intervals(x0, x1, _edge_holes("bottom")) if need_b else []
-            top_intervals = _subtract_intervals(x0, x1, _edge_holes("top")) if need_t else []
+            left_intervals = _subtract_intervals(sy0, sy1, _edge_holes("left")) if need_l else []
+            right_intervals = _subtract_intervals(sy0, sy1, _edge_holes("right")) if need_r else []
+            bottom_intervals = _subtract_intervals(sx0, sx1, _edge_holes("bottom")) if need_b else []
+            top_intervals = _subtract_intervals(sx0, sx1, _edge_holes("top")) if need_t else []
 
             if mode == "stretch":
-                s = min(0.5, tw * 0.05, th * 0.05)
+                s = min(0.5, (sx1 - sx0) * 0.05, (sy1 - sy0) * 0.05)
                 if s > 0.01:
-                    k = (b + eps) / s
-                    for a, c_end in left_intervals:
-                        tx = x0 - b - k * x0
-                        bleed_ops.append(
-                            f"q {x0 - b:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
-                            f"{k:.6f} 0 0 1 {tx:.4f} 0 cm /{trim_form_name} Do Q"
-                        )
-                    for a, c_end in right_intervals:
-                        tx = x1 - eps - k * (x1 - s)
-                        bleed_ops.append(
-                            f"q {x1 - eps:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
-                            f"{k:.6f} 0 0 1 {tx:.4f} 0 cm /{trim_form_name} Do Q"
-                        )
-                    for a, c_end in bottom_intervals:
-                        ty = y0 - b - k * y0
-                        bleed_ops.append(
-                            f"q {a:.4f} {y0 - b:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
-                            f"1 0 0 {k:.6f} 0 {ty:.4f} cm /{trim_form_name} Do Q"
-                        )
-                    for a, c_end in top_intervals:
-                        ty = y1 - eps - k * (y1 - s)
-                        bleed_ops.append(
-                            f"q {a:.4f} {y1 - eps:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
-                            f"1 0 0 {k:.6f} 0 {ty:.4f} cm /{trim_form_name} Do Q"
-                        )
-                    # Active corners
+                    k_l = (b + d_l + eps) / s
+                    k_r = (b + d_r + eps) / s
+                    k_b = (b + d_b + eps) / s
+                    k_t = (b + d_t + eps) / s
+                    tx_l = x0 - b - k_l * sx0
+                    tx_r = sx1 - eps - k_r * (sx1 - s)
+                    ty_b = y0 - b - k_b * sy0
+                    ty_t = sy1 - eps - k_t * (sy1 - s)
+                    # Draw active corners first so edge strips stay seamless on top
                     if need_b and need_l:
                         bleed_ops.append(
-                            f"q {x0 - b:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                            f"{k:.6f} 0 0 {k:.6f} {x0 - b - k * x0:.4f} {y0 - b - k * y0:.4f} cm /{trim_form_name} Do Q"
+                            f"q {x0 - b:.4f} {y0 - b:.4f} {b + d_l + eps:.4f} {b + d_b + eps:.4f} re W n "
+                            f"{k_l:.6f} 0 0 {k_b:.6f} {tx_l:.4f} {ty_b:.4f} cm /{trim_form_name} Do Q"
                         )
                     if need_b and need_r:
                         bleed_ops.append(
-                            f"q {x1 - eps:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                            f"{k:.6f} 0 0 {k:.6f} {x1 - eps - k * (x1 - s):.4f} {y0 - b - k * y0:.4f} cm /{trim_form_name} Do Q"
+                            f"q {sx1 - eps:.4f} {y0 - b:.4f} {b + d_r + eps:.4f} {b + d_b + eps:.4f} re W n "
+                            f"{k_r:.6f} 0 0 {k_b:.6f} {tx_r:.4f} {ty_b:.4f} cm /{trim_form_name} Do Q"
                         )
                     if need_t and need_l:
                         bleed_ops.append(
-                            f"q {x0 - b:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                            f"{k:.6f} 0 0 {k:.6f} {x0 - b - k * x0:.4f} {y1 - eps - k * (y1 - s):.4f} cm /{trim_form_name} Do Q"
+                            f"q {x0 - b:.4f} {sy1 - eps:.4f} {b + d_l + eps:.4f} {b + d_t + eps:.4f} re W n "
+                            f"{k_l:.6f} 0 0 {k_t:.6f} {tx_l:.4f} {ty_t:.4f} cm /{trim_form_name} Do Q"
                         )
                     if need_t and need_r:
                         bleed_ops.append(
-                            f"q {x1 - eps:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                            f"{k:.6f} 0 0 {k:.6f} {x1 - eps - k * (x1 - s):.4f} {y1 - eps - k * (y1 - s):.4f} cm /{trim_form_name} Do Q"
+                            f"q {sx1 - eps:.4f} {sy1 - eps:.4f} {b + d_r + eps:.4f} {b + d_t + eps:.4f} re W n "
+                            f"{k_r:.6f} 0 0 {k_t:.6f} {tx_r:.4f} {ty_t:.4f} cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in left_intervals:
+                        bleed_ops.append(
+                            f"q {x0 - b:.4f} {a:.4f} {b + d_l + eps:.4f} {c_end - a:.4f} re W n "
+                            f"{k_l:.6f} 0 0 1 {tx_l:.4f} 0 cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in right_intervals:
+                        bleed_ops.append(
+                            f"q {sx1 - eps:.4f} {a:.4f} {b + d_r + eps:.4f} {c_end - a:.4f} re W n "
+                            f"{k_r:.6f} 0 0 1 {tx_r:.4f} 0 cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in bottom_intervals:
+                        bleed_ops.append(
+                            f"q {a:.4f} {y0 - b:.4f} {c_end - a:.4f} {b + d_b + eps:.4f} re W n "
+                            f"1 0 0 {k_b:.6f} 0 {ty_b:.4f} cm /{trim_form_name} Do Q"
+                        )
+                    for a, c_end in top_intervals:
+                        bleed_ops.append(
+                            f"q {a:.4f} {sy1 - eps:.4f} {c_end - a:.4f} {b + d_t + eps:.4f} re W n "
+                            f"1 0 0 {k_t:.6f} 0 {ty_t:.4f} cm /{trim_form_name} Do Q"
                         )
             else:
-                for a, c_end in left_intervals:
-                    bleed_ops.append(
-                        f"q {x0 - b:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
-                        f"-1 0 0 1 {2 * x0 + eps:.4f} 0 cm /{trim_form_name} Do Q"
-                    )
-                for a, c_end in right_intervals:
-                    bleed_ops.append(
-                        f"q {x1 - eps:.4f} {a:.4f} {b + eps:.4f} {c_end - a:.4f} re W n "
-                        f"-1 0 0 1 {2 * x1 - eps:.4f} 0 cm /{trim_form_name} Do Q"
-                    )
-                for a, c_end in bottom_intervals:
-                    bleed_ops.append(
-                        f"q {a:.4f} {y0 - b:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
-                        f"1 0 0 -1 0 {2 * y0 + eps:.4f} cm /{trim_form_name} Do Q"
-                    )
-                for a, c_end in top_intervals:
-                    bleed_ops.append(
-                        f"q {a:.4f} {y1 - eps:.4f} {c_end - a:.4f} {b + eps:.4f} re W n "
-                        f"1 0 0 -1 0 {2 * y1 - eps:.4f} cm /{trim_form_name} Do Q"
-                    )
-                # Active corners
+                # Draw active corners first so edge strips cover inner overlap cleanly
                 if need_b and need_l:
                     bleed_ops.append(
-                        f"q {x0 - b:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                        f"-1 0 0 -1 {2 * x0 + eps:.4f} {2 * y0 + eps:.4f} cm /{trim_form_name} Do Q"
+                        f"q {x0 - b:.4f} {y0 - b:.4f} {b + d_l + eps:.4f} {b + d_b + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * sx0 + eps:.4f} {2 * sy0 + eps:.4f} cm /{trim_form_name} Do Q"
                     )
                 if need_b and need_r:
                     bleed_ops.append(
-                        f"q {x1 - eps:.4f} {y0 - b:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                        f"-1 0 0 -1 {2 * x1 - eps:.4f} {2 * y0 + eps:.4f} cm /{trim_form_name} Do Q"
+                        f"q {sx1 - eps:.4f} {y0 - b:.4f} {b + d_r + eps:.4f} {b + d_b + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * sx1 - eps:.4f} {2 * sy0 + eps:.4f} cm /{trim_form_name} Do Q"
                     )
                 if need_t and need_l:
                     bleed_ops.append(
-                        f"q {x0 - b:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                        f"-1 0 0 -1 {2 * x0 + eps:.4f} {2 * y1 - eps:.4f} cm /{trim_form_name} Do Q"
+                        f"q {x0 - b:.4f} {sy1 - eps:.4f} {b + d_l + eps:.4f} {b + d_t + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * sx0 + eps:.4f} {2 * sy1 - eps:.4f} cm /{trim_form_name} Do Q"
                     )
                 if need_t and need_r:
                     bleed_ops.append(
-                        f"q {x1 - eps:.4f} {y1 - eps:.4f} {b + eps:.4f} {b + eps:.4f} re W n "
-                        f"-1 0 0 -1 {2 * x1 - eps:.4f} {2 * y1 - eps:.4f} cm /{trim_form_name} Do Q"
+                        f"q {sx1 - eps:.4f} {sy1 - eps:.4f} {b + d_r + eps:.4f} {b + d_t + eps:.4f} re W n "
+                        f"-1 0 0 -1 {2 * sx1 - eps:.4f} {2 * sy1 - eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in left_intervals:
+                    bleed_ops.append(
+                        f"q {x0 - b:.4f} {a:.4f} {b + d_l + eps:.4f} {c_end - a:.4f} re W n "
+                        f"-1 0 0 1 {2 * sx0 + eps:.4f} 0 cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in right_intervals:
+                    bleed_ops.append(
+                        f"q {sx1 - eps:.4f} {a:.4f} {b + d_r + eps:.4f} {c_end - a:.4f} re W n "
+                        f"-1 0 0 1 {2 * sx1 - eps:.4f} 0 cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in bottom_intervals:
+                    bleed_ops.append(
+                        f"q {a:.4f} {y0 - b:.4f} {c_end - a:.4f} {b + d_b + eps:.4f} re W n "
+                        f"1 0 0 -1 0 {2 * sy0 + eps:.4f} cm /{trim_form_name} Do Q"
+                    )
+                for a, c_end in top_intervals:
+                    bleed_ops.append(
+                        f"q {a:.4f} {sy1 - eps:.4f} {c_end - a:.4f} {b + d_t + eps:.4f} re W n "
+                        f"1 0 0 -1 0 {2 * sy1 - eps:.4f} cm /{trim_form_name} Do Q"
                     )
 
             # Layer 2b: vanishing-line tangent extensions for slanted vector shapes
@@ -1179,6 +1267,11 @@ def _step_add_bleed_mirror(doc: fitz.Document, params: Dict[str, Any]) -> str:
             if len(bleed_ops) > 2:
                 last_xref = page.get_contents()[-1]
                 orig_stream = out.xref_stream(last_xref).decode("latin1")
+                if d_l > 0.0 or d_r > 0.0 or d_t > 0.0 or d_b > 0.0:
+                    orig_stream = (
+                        f"q {sx0:.4f} {sy0:.4f} {sx1 - sx0:.4f} {sy1 - sy0:.4f} re W n\n"
+                        f"{orig_stream}\nQ"
+                    )
                 combined_stream = "\n".join(bleed_ops) + "\n" + orig_stream
                 out.update_stream(last_xref, combined_stream.encode("latin1"))
 
@@ -1209,34 +1302,101 @@ def _register_colorspace(doc: fitz.Document, owner_xref: int, cs_name: str, cs_x
             doc.xref_set_key(owner_xref, f"Resources/ColorSpace/{cs_name}", f"{cs_xref} 0 R")
 
 
+def _page_has_crop_marks(
+    page: fitz.Page,
+    trim_disp: fitz.Rect,
+    bleed_disp: fitz.Rect,
+) -> bool:
+    """Return True if `page` already has margin space and visible marks strictly outside BleedBox."""
+    avail_l = trim_disp.x0 - page.rect.x0
+    avail_r = page.rect.x1 - trim_disp.x1
+    avail_t = trim_disp.y0 - page.rect.y0
+    avail_b = page.rect.y1 - trim_disp.y1
+    if min(avail_l, avail_r, avail_t, avail_b) < 5.0 * MM_TO_PT:
+        return False
+
+    page_tol = fitz.Rect(
+        page.rect.x0 - 1.0,
+        page.rect.y0 - 1.0,
+        page.rect.x1 + 1.0,
+        page.rect.y1 + 1.0,
+    )
+    outer_count = 0
+    for d in page.get_drawings():
+        if d.get("type") not in ("s", "fs", "f"):
+            continue
+        r = fitz.Rect(d["rect"])
+        if r.intersects(bleed_disp) or not page_tol.contains(r):
+            continue
+        if min(r.width, r.height) <= 2.0 and max(r.width, r.height) >= 2.0 * MM_TO_PT:
+            outer_count += 1
+            if outer_count >= 2:
+                break
+    if outer_count < 2:
+        return False
+
+    # Confirm marks actually render outside BleedBox (ignores unclipped Form XObject paths)
+    pad = 1.5
+    outer_bands = [
+        fitz.Rect(page.rect.x0, page.rect.y0, bleed_disp.x0 - pad, page.rect.y1),
+        fitz.Rect(bleed_disp.x1 + pad, page.rect.y0, page.rect.x1, page.rect.y1),
+        fitz.Rect(page.rect.x0, page.rect.y0, page.rect.x1, bleed_disp.y0 - pad),
+        fitz.Rect(page.rect.x0, bleed_disp.y1 + pad, page.rect.x1, page.rect.y1),
+    ]
+    visible_bands = 0
+    for band in outer_bands:
+        if band.width < 1.0 or band.height < 1.0:
+            continue
+        pix = page.get_pixmap(dpi=144, clip=band, alpha=False)
+        if pix.width < 1 or pix.height < 1:
+            continue
+        arr = np.frombuffer(pix.samples, dtype=np.uint8)
+        if int(arr.min()) < 245:
+            visible_bands += 1
+            if visible_bands >= 2:
+                return True
+    return False
+
+
 def _step_add_crop_marks(doc: fitz.Document, params: Dict[str, Any]) -> str:
     offset_mm = max(0.0, float(params.get("offset_mm", 3.0)))
     length_mm = max(1.0, float(params.get("length_mm", 5.0)))
     stroke_pt = max(0.1, float(params.get("stroke_pt", 0.25)))
     margin_mm = max(0.0, float(params.get("margin_mm", 2.0)))
     registration_color = bool(params.get("registration_color", True))
+    only_if_missing = bool(params.get("only_if_missing", False))
 
     offset_pt = offset_mm * MM_TO_PT
     length_pt = length_mm * MM_TO_PT
     min_avail_pt = (offset_mm + length_mm + 0.5) * MM_TO_PT
     needed_pt = (offset_mm + length_mm + margin_mm) * MM_TO_PT
 
+    page_needs_marks: List[bool] = []
     needs_rebuild = False
     for i in range(doc.page_count):
         src = doc[i]
         disp_mat = page_display_matrix(src)
         trim_disp = src.trimbox * disp_mat
-        avail_l = trim_disp.x0 - src.rect.x0
-        avail_r = src.rect.x1 - trim_disp.x1
-        avail_t = trim_disp.y0 - src.rect.y0
-        avail_b = src.rect.y1 - trim_disp.y1
-        if min(avail_l, avail_r, avail_t, avail_b) < min_avail_pt:
-            needs_rebuild = True
-            break
+        bleed_disp = src.bleedbox * disp_mat
+        has_marks = only_if_missing and _page_has_crop_marks(src, trim_disp, bleed_disp)
+        page_needs_marks.append(not has_marks)
+        if not has_marks:
+            avail_l = trim_disp.x0 - src.rect.x0
+            avail_r = src.rect.x1 - trim_disp.x1
+            avail_t = trim_disp.y0 - src.rect.y0
+            avail_b = src.rect.y1 - trim_disp.y1
+            if min(avail_l, avail_r, avail_t, avail_b) < min_avail_pt:
+                needs_rebuild = True
+
+    if not any(page_needs_marks):
+        return f"Traits de coupe déjà présents et préservés sur {doc.page_count} page(s)."
 
     if needs_rebuild:
         out = fitz.open()
         for i in range(doc.page_count):
+            if not page_needs_marks[i]:
+                out.insert_pdf(doc, from_page=i, to_page=i)
+                continue
             src = doc[i]
             disp_mat = page_display_matrix(src)
             trim_disp = src.trimbox * disp_mat
@@ -1285,7 +1445,11 @@ def _step_add_crop_marks(doc: fitz.Document, params: Dict[str, Any]) -> str:
             "[ /Separation /All /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 1 1] /N 1 >> ]",
         )
 
+    added_count = 0
     for i in range(doc.page_count):
+        if not page_needs_marks[i]:
+            continue
+        added_count += 1
         page = doc[i]
         trim_disp = page.trimbox * page_display_matrix(page)
         inv_tm = ~page.transformation_matrix
@@ -1334,7 +1498,13 @@ def _step_add_crop_marks(doc: fitz.Document, params: Dict[str, Any]) -> str:
             "[" + " ".join(f"{cx} 0 R" for cx in [*c_xrefs, new_cx]) + "]",
         )
 
+    preserved_count = doc.page_count - added_count
     color_label = "repérage /All" if registration_color else "noir 100% K"
+    if preserved_count:
+        return (
+            f"Traits de coupe (hirondelles {length_mm} mm, décalage {offset_mm} mm, "
+            f"{color_label}) ajoutés sur {added_count} page(s) ({preserved_count} préservée(s))."
+        )
     return (
         f"Traits de coupe (hirondelles {length_mm} mm, décalage {offset_mm} mm, "
         f"{color_label}) ajoutés sur {doc.page_count} page(s)."

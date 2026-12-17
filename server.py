@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -103,6 +104,91 @@ PROGRESS_LOCK = threading.Lock()
 PROGRESS_JOBS: Dict[str, Dict[str, Any]] = {}
 LATEST_JOB_ID: Optional[str] = None
 MAX_PROGRESS_JOBS = 20
+
+ACROBAT_JOBS_COND = threading.Condition()
+ACROBAT_JOBS_LOCK = ACROBAT_JOBS_COND
+ACROBAT_JOBS: Dict[str, Dict[str, Any]] = {}
+MAX_ACROBAT_JOBS = 30
+
+
+def _acrobat_action_title(action: str) -> str:
+    titles = {
+        "fix_fogra51": "Papier Couché (FOGRA51)",
+        "fix_fogra52": "Papier Offset (FOGRA52)",
+        "fix_offset": "Préparation Offset",
+        "annotate": "Contrôle Offset & Rapport annoté",
+        "open_studio": "Ouverture dans PrintGuard Studio",
+    }
+    return titles.get(action, "Traitement PrintGuard Pro")
+
+
+def _create_acrobat_job(action: str, filename: str) -> str:
+    job_id = f"acrobat_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+    now = time.time()
+    title = _acrobat_action_title(action)
+    label = f"{title} — Démarrage…"
+    with ACROBAT_JOBS_COND:
+        ACROBAT_JOBS[job_id] = {
+            "job_id": job_id,
+            "seq": 1,
+            "action": action,
+            "filename": filename,
+            "done": False,
+            "cancelled": False,
+            "active": True,
+            "stage": "queued",
+            "label": label,
+            "detail": filename,
+            "percent": 10,
+            "result": None,
+            "error": None,
+            "status_code": 200,
+            "created_at": now,
+            "updated_at": now,
+        }
+        if len(ACROBAT_JOBS) > MAX_ACROBAT_JOBS:
+            finished_keys = [k for k, v in ACROBAT_JOBS.items() if k != job_id and v.get("done")]
+            pool = finished_keys if finished_keys else [k for k in ACROBAT_JOBS.keys() if k != job_id]
+            if pool:
+                oldest_key = min(pool, key=lambda k: ACROBAT_JOBS[k].get("updated_at", 0.0))
+                ACROBAT_JOBS.pop(oldest_key, None)
+        ACROBAT_JOBS_COND.notify_all()
+    _set_job_progress(
+        job_id,
+        active=True,
+        workflow="acrobat",
+        stage="queued",
+        label=label,
+        detail=filename,
+        percent=10,
+    )
+    return job_id
+
+
+def _update_acrobat_job(job_id: Optional[str], **fields: Any) -> None:
+    if not job_id:
+        return
+    with ACROBAT_JOBS_COND:
+        entry = ACROBAT_JOBS.get(job_id)
+        if entry is None:
+            return
+        entry.update(fields)
+        entry["seq"] = int(entry.get("seq", 0)) + 1
+        entry["updated_at"] = time.time()
+        progress_fields = {
+            k: entry[k]
+            for k in ("active", "stage", "label", "detail", "percent")
+            if k in entry
+        }
+        ACROBAT_JOBS_COND.notify_all()
+    _set_job_progress(job_id, workflow="acrobat", **progress_fields)
+
+
+def _is_acrobat_job_cancelled(job_id: Optional[str]) -> bool:
+    if not job_id:
+        return False
+    with ACROBAT_JOBS_COND:
+        return bool(ACROBAT_JOBS.get(job_id, {}).get("cancelled", False))
 
 
 def _set_job_progress(job_id: Optional[str], **fields: Any) -> None:
@@ -1257,14 +1343,15 @@ def open_in_acrobat_endpoint() -> Any:
     return jsonify({"opened": bool(res.get("ok")), "viewer": res.get("viewer"), "path": str(pdf_path)})
 
 
-def _process_acrobat_sync_for_path(
+def _execute_acrobat_sync_for_path(
     pdf_path: Path,
     action: str,
     profile_id: str,
     current_page: int,
     open_in_acrobat: bool = True,
     open_browser: bool = True,
-) -> Any:
+    job_id: Optional[str] = None,
+) -> tuple[Dict[str, Any], int]:
     """Shared handler for Acrobat sync once a readable `pdf_path` is available."""
     if action == "open_studio":
         with STATE_LOCK:
@@ -1275,28 +1362,57 @@ def _process_acrobat_sync_for_path(
         studio_url = f"http://127.0.0.1:{_current_port()}"
         if open_browser:
             open_path_in_os(studio_url, popen_fn=subprocess.Popen)
-        return jsonify(
+        return (
             {
                 "ok": True,
                 "queued": True,
                 "path": str(pdf_path),
                 "studio_url": studio_url,
-            }
+            },
+            200,
         )
 
+    title = _acrobat_action_title(action)
+    is_fix = action in ("fix_offset", "fix_fogra51", "fix_fogra52")
     profile = load_profiles(PROFILES_DIR).get(profile_id) or next(iter(load_profiles(PROFILES_DIR).values()))
+
+    def on_initial_analysis(ev: Dict[str, Any]) -> None:
+        raw_pct = float(ev.get("percent", 0))
+        pct = (10 + int((raw_pct / 100.0) * 18)) if is_fix else (12 + int((raw_pct / 100.0) * 60))
+        if ev.get("stage") == "analyzing" and ev.get("total_pages"):
+            lbl = f"{title} — Analyse page {ev.get('page', 0)}/{ev.get('total_pages')}"
+        else:
+            lbl = f"{title} — {ev.get('label', 'Analyse en cours…')}"
+        _update_acrobat_job(
+            job_id,
+            active=True,
+            stage="analyzing",
+            label=lbl,
+            detail=ev.get("detail", ""),
+            percent=pct,
+        )
+
     try:
-        analysis = analyze_pdf(pdf_path, profile=profile, include_objects=True)
+        analysis = analyze_pdf(
+            pdf_path,
+            profile=profile,
+            include_objects=True,
+            progress_cb=on_initial_analysis if job_id else None,
+        )
     except (PermissionError, OSError, fitz.FileDataError) as exc:
         if isinstance(exc, PermissionError) or "Operation not permitted" in str(exc):
-            return jsonify(
+            return (
                 {
                     "ok": False,
                     "needs_copy": True,
                     "workspace_posix": str(UPLOADS_DIR),
-                }
+                },
+                200,
             )
-        return jsonify({"error": str(exc)}), 500
+        return {"error": str(exc)}, 500
+
+    if _is_acrobat_job_cancelled(job_id):
+        return {"ok": False, "cancelled": True}, 200
 
     with STATE_LOCK:
         STATE["active_pdf"] = str(pdf_path)
@@ -1314,9 +1430,27 @@ def _process_acrobat_sync_for_path(
     }
 
     if action == "annotate":
+        _update_acrobat_job(
+            job_id,
+            active=True,
+            stage="annotating",
+            label=f"{title} — Génération du PDF annoté…",
+            detail=pdf_path.name,
+            percent=78,
+        )
         out_ann = _resolve_default_output_path(pdf_path, "_preflight_annotated")
         annotated = create_annotated_pdf(pdf_path, analysis, output_path=out_ann)
         resp["annotated_path"] = str(annotated)
+        if _is_acrobat_job_cancelled(job_id):
+            return {"ok": False, "cancelled": True}, 200
+        _update_acrobat_job(
+            job_id,
+            active=True,
+            stage="finalizing",
+            label=f"{title} — Finalisation…",
+            detail=annotated.name,
+            percent=96,
+        )
         if open_in_acrobat:
             open_in_acrobat_app(annotated)
     elif action in ("fix_offset", "fix_fogra51", "fix_fogra52"):
@@ -1327,17 +1461,230 @@ def _process_acrobat_sync_for_path(
         }
         al = load_action_lists(ACTIONS_DIR)[al_map[action]]
         out_fixed = _resolve_default_output_path(pdf_path, "_fixed")
-        fixed = run_action_list(pdf_path, steps=al["steps"], output_path=out_fixed)
+
+        def on_fix_progress(ev: Dict[str, Any]) -> None:
+            raw_pct = float(ev.get("percent", 0))
+            pct = 30 + int((raw_pct / 100.0) * 46)
+            _update_acrobat_job(
+                job_id,
+                active=True,
+                stage=ev.get("stage", "fixing"),
+                label=f"{title} — {ev.get('label', 'Correction en cours…')}",
+                detail=ev.get("detail", ""),
+                percent=min(76, pct),
+            )
+
+        fixed = run_action_list(
+            pdf_path,
+            steps=al["steps"],
+            output_path=out_fixed,
+            progress_cb=on_fix_progress if job_id else None,
+        )
         resp["fixed_path"] = fixed["output_path"]
-        new_analysis = analyze_pdf(fixed["output_path"], profile=profile, include_objects=True)
+        if _is_acrobat_job_cancelled(job_id):
+            return {"ok": False, "cancelled": True}, 200
+
+        def on_recheck_progress(ev: Dict[str, Any]) -> None:
+            raw_pct = float(ev.get("percent", 0))
+            pct = 78 + int((raw_pct / 100.0) * 18)
+            if ev.get("stage") == "analyzing" and ev.get("total_pages"):
+                lbl = f"{title} — Re-contrôle page {ev.get('page', 0)}/{ev.get('total_pages')}"
+            else:
+                lbl = f"{title} — Re-contrôle prépresse…"
+            _update_acrobat_job(
+                job_id,
+                active=True,
+                stage="reanalyzing",
+                label=lbl,
+                detail=ev.get("detail", ""),
+                percent=min(96, pct),
+            )
+
+        new_analysis = analyze_pdf(
+            fixed["output_path"],
+            profile=profile,
+            include_objects=True,
+            progress_cb=on_recheck_progress if job_id else None,
+        )
         with STATE_LOCK:
             STATE["active_pdf"] = fixed["output_path"]
             STATE["last_analysis"] = new_analysis
             STATE["acrobat_sync_ts"] = time.time()
+        if _is_acrobat_job_cancelled(job_id):
+            return {"ok": False, "cancelled": True}, 200
+        _update_acrobat_job(
+            job_id,
+            active=True,
+            stage="finalizing",
+            label=f"{title} — Finalisation…",
+            detail=Path(fixed["output_path"]).name,
+            percent=98,
+        )
         if open_in_acrobat:
             open_in_acrobat_app(Path(fixed["output_path"]))
 
-    return jsonify(resp)
+    return resp, 200
+
+
+def _process_acrobat_sync_for_path(
+    pdf_path: Path,
+    action: str,
+    profile_id: str,
+    current_page: int,
+    open_in_acrobat: bool = True,
+    open_browser: bool = True,
+) -> Any:
+    """Synchronous Flask response wrapper around `_execute_acrobat_sync_for_path`."""
+    data, status_code = _execute_acrobat_sync_for_path(
+        pdf_path,
+        action=action,
+        profile_id=profile_id,
+        current_page=current_page,
+        open_in_acrobat=open_in_acrobat,
+        open_browser=open_browser,
+    )
+    return jsonify(data), status_code
+
+
+def _start_acrobat_async_job(
+    pdf_path: Path,
+    action: str,
+    profile_id: str,
+    current_page: int,
+    open_in_acrobat: bool = True,
+    open_browser: bool = True,
+) -> Dict[str, Any]:
+    """Launch an Acrobat sync/fix action in a background thread and return job metadata."""
+    job_id = _create_acrobat_job(action, pdf_path.name)
+    title = _acrobat_action_title(action)
+
+    def _worker() -> None:
+        try:
+            data, status_code = _execute_acrobat_sync_for_path(
+                pdf_path,
+                action=action,
+                profile_id=profile_id,
+                current_page=current_page,
+                open_in_acrobat=open_in_acrobat,
+                open_browser=open_browser,
+                job_id=job_id,
+            )
+            if _is_acrobat_job_cancelled(job_id) or data.get("cancelled"):
+                _update_acrobat_job(
+                    job_id,
+                    done=True,
+                    active=False,
+                    cancelled=True,
+                    stage="cancelled",
+                    label="Opération annulée",
+                    result=data,
+                    status_code=status_code,
+                )
+            elif status_code >= 400 or data.get("error"):
+                _update_acrobat_job(
+                    job_id,
+                    done=True,
+                    active=False,
+                    stage="error",
+                    label=f"{title} — Erreur",
+                    error=data.get("error") or "Erreur interne.",
+                    result=data,
+                    status_code=status_code,
+                )
+            else:
+                _update_acrobat_job(
+                    job_id,
+                    done=True,
+                    active=False,
+                    stage="done",
+                    percent=100,
+                    label=f"{title} — Terminé",
+                    result=data,
+                    status_code=status_code,
+                )
+        except Exception as exc:
+            _update_acrobat_job(
+                job_id,
+                done=True,
+                active=False,
+                stage="error",
+                label=f"{title} — Erreur",
+                error=str(exc),
+                status_code=500,
+            )
+
+    threading.Thread(target=_worker, name=f"AcrobatJob-{job_id}", daemon=True).start()
+    return {
+        "ok": True,
+        "accepted": True,
+        "job_id": job_id,
+        "seq": 1,
+        "action": action,
+        "stage": "queued",
+        "label": f"{title} — Démarrage…",
+        "detail": pdf_path.name,
+        "percent": 10,
+    }
+
+
+@app.route("/api/acrobat/job/<job_id>", methods=["GET"])
+def acrobat_job_status(job_id: str) -> Any:
+    try:
+        wait_sec = float(request.args.get("wait", "0") or 0.0)
+    except (TypeError, ValueError):
+        wait_sec = 0.0
+    wait_sec = max(0.0, min(2.0, wait_sec))
+
+    try:
+        after_seq = int(request.args.get("after_seq", "0") or 0)
+    except (TypeError, ValueError):
+        after_seq = 0
+
+    with ACROBAT_JOBS_COND:
+        job = ACROBAT_JOBS.get(job_id)
+        if not job:
+            return jsonify({"ok": False, "error": "Tâche introuvable."}), 404
+        if (
+            wait_sec > 0.0
+            and not job.get("done")
+            and not job.get("cancelled")
+            and int(job.get("seq", 0)) <= after_seq
+        ):
+            deadline = time.monotonic() + wait_sec
+            while (
+                not job.get("done")
+                and not job.get("cancelled")
+                and int(job.get("seq", 0)) <= after_seq
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                ACROBAT_JOBS_COND.wait(timeout=remaining)
+                job = ACROBAT_JOBS.get(job_id)
+                if not job:
+                    return jsonify({"ok": False, "error": "Tâche introuvable."}), 404
+        snapshot = dict(job)
+    snapshot["ok"] = True
+    resp = jsonify(snapshot)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return resp
+
+
+@app.route("/api/acrobat/job/<job_id>/cancel", methods=["POST"])
+def acrobat_job_cancel(job_id: str) -> Any:
+    with ACROBAT_JOBS_COND:
+        job = ACROBAT_JOBS.get(job_id)
+        if not job:
+            return jsonify({"ok": False, "error": "Tâche introuvable."}), 404
+        if not job.get("done"):
+            job["cancelled"] = True
+            job["active"] = False
+            job["stage"] = "cancelled"
+            job["label"] = "Annulation en cours…"
+            job["seq"] = int(job.get("seq", 0)) + 1
+            job["updated_at"] = time.time()
+            ACROBAT_JOBS_COND.notify_all()
+    return jsonify({"ok": True, "cancelled": True, "job_id": job_id})
 
 
 @app.route("/api/acrobat/upload", methods=["POST"])
@@ -1365,6 +1712,19 @@ def acrobat_upload() -> Any:
     current_page = int(request.args.get("current_page", 1))
     open_in_acrobat = request.args.get("open_in_acrobat", "1") != "0"
     open_browser = request.args.get("open_browser", "1") != "0"
+    async_mode = request.args.get("async", "0").strip().lower() in ("1", "true", "yes")
+
+    if async_mode and action != "open_studio":
+        return jsonify(
+            _start_acrobat_async_job(
+                target,
+                action=action,
+                profile_id=profile_id,
+                current_page=current_page,
+                open_in_acrobat=open_in_acrobat,
+                open_browser=open_browser,
+            )
+        )
 
     return _process_acrobat_sync_for_path(
         target,
@@ -1397,13 +1757,32 @@ def acrobat_sync() -> Any:
             }
         )
 
+    action = payload.get("action", "open_studio")
+    profile_id = payload.get("profile_id", "offset_cmyk_300")
+    current_page = int(payload.get("current_page", 1))
+    open_in_acrobat = bool(payload.get("open_in_acrobat", True))
+    open_browser = bool(payload.get("open_browser", True))
+    async_mode = bool(payload.get("async", False))
+
+    if async_mode and action != "open_studio":
+        return jsonify(
+            _start_acrobat_async_job(
+                pdf_path,
+                action=action,
+                profile_id=profile_id,
+                current_page=current_page,
+                open_in_acrobat=open_in_acrobat,
+                open_browser=open_browser,
+            )
+        )
+
     return _process_acrobat_sync_for_path(
         pdf_path,
-        action=payload.get("action", "open_studio"),
-        profile_id=payload.get("profile_id", "offset_cmyk_300"),
-        current_page=int(payload.get("current_page", 1)),
-        open_in_acrobat=bool(payload.get("open_in_acrobat", True)),
-        open_browser=bool(payload.get("open_browser", True)),
+        action=action,
+        profile_id=profile_id,
+        current_page=current_page,
+        open_in_acrobat=open_in_acrobat,
+        open_browser=open_browser,
     )
 
 

@@ -10,6 +10,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -895,6 +896,8 @@ class TestPrintGuardPro(unittest.TestCase):
         self.assertEqual(first_line, "#!/bin/zsh")
 
     def test_prepare_fogra51_coated_fixes_colors_bleed_and_output_intent(self) -> None:
+        from engine.pdf_analyzer import page_display_matrix
+
         steps = BUILTIN_ACTION_LISTS["prepare_fogra51_coated"]["steps"]
         fixed_path = self.work / "flyer_fogra51.pdf"
         res = run_action_list(self.sample_pdf, steps=steps, output_path=fixed_path)
@@ -912,7 +915,27 @@ class TestPrintGuardPro(unittest.TestCase):
         self.assertNotIn("RGB_TEXT_OR_VECTOR", codes_after)
         self.assertLessEqual(post["pages"][0]["tac"]["max_tac_percent"], 300.5)
 
+        d_out = fitz.open(str(fixed_path))
+        p_out = d_out[0]
+        bleed_disp = p_out.bleedbox * page_display_matrix(p_out)
+        crop_strokes = [
+            d for d in p_out.get_drawings()
+            if d.get("type") == "s"
+            and d.get("width") is not None
+            and abs(float(d["width"]) - 0.25) < 0.02
+            and not fitz.Rect(d["rect"]).intersects(bleed_disp)
+        ]
+        self.assertEqual(len(crop_strokes), 8)
+        has_reg_sep = any(
+            "/Separation /All" in d_out.xref_object(x, compressed=False)
+            for x in range(1, d_out.xref_length())
+        )
+        self.assertTrue(has_reg_sep)
+        d_out.close()
+
     def test_prepare_fogra52_uncoated_produces_distinct_separation_and_caps_tac(self) -> None:
+        from engine.pdf_analyzer import page_display_matrix
+
         # Build a PDF with rich CMYK (>330% TAC) + RGB artwork
         src = self.work / "mix_fogra52.pdf"
         doc = fitz.open()
@@ -942,10 +965,93 @@ class TestPrintGuardPro(unittest.TestCase):
         self.assertNotIn("RGB_IMAGE", codes52)
         self.assertNotIn("RGB_TEXT_OR_VECTOR", codes52)
 
+        d52 = fitz.open(str(out_52))
+        p52 = d52[0]
+        bleed52 = p52.bleedbox * page_display_matrix(p52)
+        crop52 = [
+            d for d in p52.get_drawings()
+            if d.get("type") == "s"
+            and d.get("width") is not None
+            and abs(float(d["width"]) - 0.25) < 0.02
+            and not fitz.Rect(d["rect"]).intersects(bleed52)
+        ]
+        self.assertEqual(len(crop52), 8)
+        has_reg_sep_52 = any(
+            "/Separation /All" in d52.xref_object(x, compressed=False)
+            for x in range(1, d52.xref_length())
+        )
+        self.assertTrue(has_reg_sep_52)
+        d52.close()
+
         # Verify FOGRA51 vs FOGRA52 produce different CMYK pixel values for the same RGB blue
         c51 = color_profiles.rgb_tuple_to_cmyk(30 / 255.0, 90 / 255.0, 200 / 255.0, profile_id="FOGRA51")
         c52 = color_profiles.rgb_tuple_to_cmyk(30 / 255.0, 90 / 255.0, 200 / 255.0, profile_id="FOGRA52")
         self.assertNotEqual(c51, c52)
+
+    def test_bleed_mirror_eliminates_micro_white_seam_and_fogra_preserves_existing_marks(self) -> None:
+        from engine.pdf_analyzer import page_display_matrix
+
+        # Source PDF with opaque white page background and dark blue artwork inset 1.3 pt left & 0.8 pt top
+        src = self.work / "micro_white_seam.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=240, height=180)
+        p.draw_rect(fitz.Rect(0, 0, 240, 180), fill=(1.0, 1.0, 1.0))
+        p.draw_rect(fitz.Rect(1.3, 0.8, 240.0, 120.0), fill=(0.15, 0.35, 0.72))
+        doc.save(str(src))
+        doc.close()
+
+        for list_id in ("prepare_fogra51_coated", "prepare_fogra52_uncoated"):
+            out_pdf = self.work / f"seam_{list_id}.pdf"
+            run_action_list(src, steps=BUILTIN_ACTION_LISTS[list_id]["steps"], output_path=out_pdf)
+
+            d_out = fitz.open(str(out_pdf))
+            p_out = d_out[0]
+            trim_d = p_out.trimbox * page_display_matrix(p_out)
+            bleed_d = p_out.bleedbox * page_display_matrix(p_out)
+
+            # Check horizontal seam across left bleed -> inside trim (avoiding top/bottom corners)
+            clip_left = fitz.Rect(bleed_d.x0 + 0.5, trim_d.y0 + 10.0, trim_d.x0 + 4.0, trim_d.y0 + 60.0)
+            pix_l = p_out.get_pixmap(dpi=144, clip=clip_left, alpha=False)
+            arr_l = np.frombuffer(pix_l.samples, dtype=np.uint8).reshape(pix_l.h, pix_l.w, 3)
+            col_means = arr_l.mean(axis=(0, 2))
+            self.assertLess(float(col_means.max()), 220.0, f"White vertical seam detected in {list_id}: {col_means}")
+
+            # Check vertical seam across top bleed -> inside trim
+            clip_top = fitz.Rect(trim_d.x0 + 10.0, bleed_d.y0 + 0.5, trim_d.x0 + 100.0, trim_d.y0 + 4.0)
+            pix_t = p_out.get_pixmap(dpi=144, clip=clip_top, alpha=False)
+            arr_t = np.frombuffer(pix_t.samples, dtype=np.uint8).reshape(pix_t.h, pix_t.w, 3)
+            row_means = arr_t.mean(axis=(1, 2))
+            self.assertLess(float(row_means.max()), 220.0, f"White horizontal seam detected in {list_id}: {row_means}")
+
+            crop_strokes = [
+                d for d in p_out.get_drawings()
+                if d.get("type") == "s"
+                and d.get("width") is not None
+                and abs(float(d["width"]) - 0.25) < 0.02
+                and not fitz.Rect(d["rect"]).intersects(bleed_d)
+            ]
+            self.assertEqual(len(crop_strokes), 8)
+            orig_size = (p_out.rect.width, p_out.rect.height)
+            d_out.close()
+
+            # Re-running FOGRA51 on a PDF that already has bleed + crop marks must preserve exact 8 marks and MediaBox
+            if list_id == "prepare_fogra51_coated":
+                out_twice = self.work / "seam_twice.pdf"
+                run_action_list(out_pdf, steps=BUILTIN_ACTION_LISTS["prepare_fogra51_coated"]["steps"], output_path=out_twice)
+                d2 = fitz.open(str(out_twice))
+                p2 = d2[0]
+                bleed2 = p2.bleedbox * page_display_matrix(p2)
+                self.assertAlmostEqual(p2.rect.width, orig_size[0], delta=0.1)
+                self.assertAlmostEqual(p2.rect.height, orig_size[1], delta=0.1)
+                crop2 = [
+                    d for d in p2.get_drawings()
+                    if d.get("type") == "s"
+                    and d.get("width") is not None
+                    and abs(float(d["width"]) - 0.25) < 0.02
+                    and not fitz.Rect(d["rect"]).intersects(bleed2)
+                ]
+                self.assertEqual(len(crop2), 8)
+                d2.close()
 
     def test_convert_to_icc_profile_fallback_without_icc_files(self) -> None:
         out_fb = self.work / "fallback_52.pdf"
@@ -989,6 +1095,112 @@ class TestPrintGuardPro(unittest.TestCase):
                 self.assertEqual(post["document"]["output_intent"], expected_oi)
         finally:
             server.HOTFOLDER.output_dir = orig_hotfolder_out
+
+    def test_acrobat_async_jobs_progress_and_cancel(self) -> None:
+        client = server.app.test_client()
+        orig_hotfolder_out = server.HOTFOLDER.output_dir
+        orig_uploads = server.UPLOADS_DIR
+        server.HOTFOLDER.output_dir = self.work / "hf_out_async"
+        server.UPLOADS_DIR = self.work / "uploads_async"
+
+        def _poll_until_done(job_id: str, start_seq: int = 0, timeout: float = 15.0) -> dict:
+            deadline = time.monotonic() + timeout
+            last = {}
+            seq = start_seq
+            while time.monotonic() < deadline:
+                r = client.get(f"/api/acrobat/job/{job_id}?wait=0.3&after_seq={seq}")
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("no-store", r.headers.get("Cache-Control", ""))
+                last = r.get_json()
+                self.assertTrue(last["ok"])
+                seq = max(seq, int(last.get("seq", 0)))
+                if last.get("done"):
+                    self.assertGreater(seq, 1)
+                    return last
+            self.fail(f"Async job {job_id} did not finish within {timeout}s (last={last})")
+
+        try:
+            raw_pdf_bytes = self.sample_pdf.read_bytes()
+
+            # 1. Async upload fix_fogra51
+            r_up = client.post(
+                "/api/acrobat/upload?filename=async_f51.pdf&action=fix_fogra51&async=1&open_in_acrobat=0",
+                data=raw_pdf_bytes,
+                content_type="application/pdf",
+            )
+            self.assertEqual(r_up.status_code, 200)
+            up_data = r_up.get_json()
+            self.assertTrue(up_data["accepted"])
+            self.assertTrue(up_data["job_id"])
+            self.assertGreaterEqual(up_data["seq"], 1)
+            job_f51 = _poll_until_done(up_data["job_id"], start_seq=up_data["seq"])
+            self.assertEqual(job_f51["percent"], 100)
+            self.assertTrue(job_f51["result"]["ok"])
+            fixed_f51 = Path(job_f51["result"]["fixed_path"])
+            self.assertTrue(fixed_f51.exists())
+            self.assertEqual(
+                analyze_pdf(fixed_f51, BUILTIN_PROFILES["pdfx_4"])["document"]["output_intent"],
+                "FOGRA51",
+            )
+
+            # 2. Async sync fix_fogra52
+            r_sync = client.post(
+                "/api/acrobat/sync",
+                json={
+                    "path": str(self.sample_pdf),
+                    "action": "fix_fogra52",
+                    "async": True,
+                    "open_in_acrobat": False,
+                },
+            )
+            self.assertEqual(r_sync.status_code, 200)
+            sync_data = r_sync.get_json()
+            self.assertTrue(sync_data["accepted"])
+            job_f52 = _poll_until_done(sync_data["job_id"])
+            self.assertEqual(job_f52["percent"], 100)
+            fixed_f52 = Path(job_f52["result"]["fixed_path"])
+            self.assertTrue(fixed_f52.exists())
+            self.assertEqual(
+                analyze_pdf(fixed_f52, BUILTIN_PROFILES["pdfx_4"])["document"]["output_intent"],
+                "FOGRA52",
+            )
+
+            # 3. Async upload annotate
+            r_ann = client.post(
+                "/api/acrobat/upload?filename=async_ann.pdf&action=annotate&async=1&open_in_acrobat=0",
+                data=raw_pdf_bytes,
+                content_type="application/pdf",
+            )
+            self.assertEqual(r_ann.status_code, 200)
+            ann_start = r_ann.get_json()
+            self.assertTrue(ann_start["accepted"])
+            job_ann = _poll_until_done(ann_start["job_id"])
+            self.assertEqual(job_ann["percent"], 100)
+            self.assertTrue(Path(job_ann["result"]["annotated_path"]).exists())
+
+            # 4. Cancel endpoint & 404 for unknown job
+            r_cancel_start = client.post(
+                "/api/acrobat/sync",
+                json={
+                    "path": str(self.sample_pdf),
+                    "action": "fix_fogra51",
+                    "async": True,
+                    "open_in_acrobat": False,
+                },
+            )
+            self.assertEqual(r_cancel_start.status_code, 200)
+            cancel_job_id = r_cancel_start.get_json()["job_id"]
+            r_cancel = client.post(f"/api/acrobat/job/{cancel_job_id}/cancel")
+            self.assertEqual(r_cancel.status_code, 200)
+            self.assertTrue(r_cancel.get_json()["cancelled"])
+            job_cancelled = _poll_until_done(cancel_job_id)
+            self.assertTrue(job_cancelled["done"])
+
+            r_missing = client.get("/api/acrobat/job/nonexistent_job_id")
+            self.assertEqual(r_missing.status_code, 404)
+        finally:
+            server.HOTFOLDER.output_dir = orig_hotfolder_out
+            server.UPLOADS_DIR = orig_uploads
 
     def _render_overprint_cmyk_sep(self, page: fitz.Page, dpi: int = 144) -> np.ndarray:
         """Render `page` with MuPDF separation simulation (overprint enabled)."""

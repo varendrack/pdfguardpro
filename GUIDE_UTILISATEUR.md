@@ -2,7 +2,7 @@
   <img src="docs/assets/logo-printguard.svg" alt="PrintGuard Pro" width="128" />
 </p>
 
-<h1 align="center">Guide Utilisateur — PrintGuard Pro v1.4.1</h1>
+<h1 align="center">Guide Utilisateur — PrintGuard Pro v1.4.2</h1>
 
 <p align="center">
   <em>Version mise en page prête à imprimer ou diffuser : <a href="GUIDE_UTILISATEUR.pdf"><strong>GUIDE_UTILISATEUR.pdf</strong></a></em>

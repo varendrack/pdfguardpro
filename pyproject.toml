@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "printguard-pro"
-version = "1.4.1"
+version = "1.4.2"
 description = "Suite prépresse professionnelle (Preflight, Listes d'Actions, Éditeur d'objets, Séparations & Hotfolders) pour macOS et Windows."
 readme = "README.md"
 requires-python = ">=3.9"

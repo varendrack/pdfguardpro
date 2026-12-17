@@ -1,4 +1,4 @@
-# PrintGuard Pro v1.4.1 — Suite Prépresse pour Adobe Acrobat Pro (macOS 26.1) & Standalone (macOS / Windows 64 bits)
+# PrintGuard Pro v1.4.2 — Suite Prépresse pour Adobe Acrobat Pro (macOS 26.1) & Standalone (macOS / Windows 64 bits)
 
 **PrintGuard Pro** est une suite complète de contrôle en amont (*Preflight*), de Listes d’Actions prépresse et d’inspection PDF pour **Adobe Acrobat Pro 26.1** (macOS Intel `x86_64` et Apple Silicon `arm64`), conçue **sans aucun risque de dégrader le logiciel Adobe** et protégée par **code PIN d’activation**.
 
