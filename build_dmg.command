@@ -43,6 +43,11 @@ for pyfile in "$PROJECT_DIR/engine/"*.py; do
   cp "$pyfile" "$STAGE_DIR/engine/"
 done
 
+if [[ -d "$PROJECT_DIR/engine/icc_profiles" ]]; then
+  mkdir -p "$STAGE_DIR/engine/icc_profiles"
+  cp "$PROJECT_DIR/engine/icc_profiles/"*.icc "$STAGE_DIR/engine/icc_profiles/" 2>/dev/null || true
+fi
+
 # Sécurité stricte : ne jamais embarquer pin_config.json dans le .dmg
 rm -f "$STAGE_DIR/engine/pin_config.json"
 rm -rf "$STAGE_DIR/engine/__pycache__" "$STAGE_DIR/.DS_Store"
