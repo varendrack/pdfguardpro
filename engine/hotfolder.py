@@ -37,12 +37,14 @@ DEFAULT_HOTFOLDER_CONFIG: Dict[str, Any] = {
     "enabled": True,
     "action_list_id": "prepare_offset_print",
     "profile_id": "offset_cmyk_300",
+    "route_by_status": False,
     "generate_html_report": False,
     "generate_annotated_pdf": False,
     "open_in_acrobat": False,
     "notify_macos": True,
     "poll_interval_sec": 1.5,
     "archive_originals": True,
+    "folders": [],
 }
 
 MAX_HISTORY_ITEMS = 50
@@ -271,11 +273,14 @@ class HotfolderManager:
 
     def _load_config(self) -> Dict[str, Any]:
         cfg = dict(DEFAULT_HOTFOLDER_CONFIG)
+        cfg["folders"] = []
         if self.config_path.exists():
             try:
                 loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     cfg.update(loaded)
+                    if not isinstance(cfg.get("folders"), list):
+                        cfg["folders"] = []
             except Exception:
                 pass
         return cfg
@@ -308,6 +313,7 @@ class HotfolderManager:
     def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         bool_keys = (
             "enabled",
+            "route_by_status",
             "generate_html_report",
             "generate_annotated_pdf",
             "open_in_acrobat",
@@ -330,6 +336,123 @@ class HotfolderManager:
             self._save_config()
             self._last_event_ts = time.time()
             return dict(self._config)
+
+    def _build_default_folder_dict(self) -> Dict[str, Any]:
+        return {
+            "id": "default",
+            "name": "Bureau (Principal)",
+            "is_default": True,
+            "enabled": bool(self._config.get("enabled", True)),
+            "input_dir": str(self.input_dir),
+            "output_dir": str(self.output_dir),
+            "archive_dir": str(self.archive_dir),
+            "action_list_id": str(self._config.get("action_list_id", "prepare_offset_print")),
+            "profile_id": str(self._config.get("profile_id", "offset_cmyk_300")),
+            "route_by_status": bool(self._config.get("route_by_status", False)),
+            "generate_html_report": bool(self._config.get("generate_html_report", False)),
+            "generate_annotated_pdf": bool(self._config.get("generate_annotated_pdf", False)),
+            "open_in_acrobat": bool(self._config.get("open_in_acrobat", False)),
+            "notify_macos": bool(self._config.get("notify_macos", True)),
+            "archive_originals": bool(self._config.get("archive_originals", True)),
+        }
+
+    def list_folders(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            folders = [self._build_default_folder_dict()]
+            for item in self._config.get("folders", []):
+                if isinstance(item, dict) and item.get("id"):
+                    folders.append(dict(item))
+            return folders
+
+    def get_folder(self, folder_id: str) -> Optional[Dict[str, Any]]:
+        for f in self.list_folders():
+            if f.get("id") == folder_id:
+                return f
+        return None
+
+    def add_folder(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(spec.get("name") or "").strip()
+        if not name:
+            raise ValueError("Le nom du hotfolder est requis.")
+        slug_base = "".join(c.lower() if c.isalnum() else "_" for c in name).strip("_") or "hotfolder"
+        with self._lock:
+            existing_ids = {"default"} | {str(f.get("id")) for f in self._config.get("folders", [])}
+            fid = slug_base
+            idx = 2
+            while fid in existing_ids:
+                fid = f"{slug_base}_{idx}"
+                idx += 1
+
+            base_dir = self.root_dir / "custom" / fid
+            in_dir = Path(spec["input_dir"]) if spec.get("input_dir") else (base_dir / "Depot")
+            out_dir = Path(spec["output_dir"]) if spec.get("output_dir") else (base_dir / "Sortie")
+            arch_dir = Path(spec["archive_dir"]) if spec.get("archive_dir") else (base_dir / "Archives")
+            in_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            arch_dir.mkdir(parents=True, exist_ok=True)
+
+            entry: Dict[str, Any] = {
+                "id": fid,
+                "name": name,
+                "is_default": False,
+                "enabled": bool(spec.get("enabled", True)),
+                "input_dir": str(in_dir),
+                "output_dir": str(out_dir),
+                "archive_dir": str(arch_dir),
+                "action_list_id": str(spec.get("action_list_id") or self._config.get("action_list_id", "prepare_offset_print")),
+                "profile_id": str(spec.get("profile_id") or self._config.get("profile_id", "offset_cmyk_300")),
+                "route_by_status": bool(spec.get("route_by_status", True)),
+                "generate_html_report": bool(spec.get("generate_html_report", False)),
+                "generate_annotated_pdf": bool(spec.get("generate_annotated_pdf", False)),
+                "open_in_acrobat": bool(spec.get("open_in_acrobat", False)),
+                "notify_macos": bool(spec.get("notify_macos", True)),
+                "archive_originals": bool(spec.get("archive_originals", True)),
+            }
+            self._config.setdefault("folders", []).append(entry)
+            self._save_config()
+            self._last_event_ts = time.time()
+            return dict(entry)
+
+    def update_folder(self, folder_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        if folder_id == "default":
+            self.update_config(patch)
+            return self.get_folder("default")  # type: ignore[return-value]
+        bool_keys = (
+            "enabled",
+            "route_by_status",
+            "generate_html_report",
+            "generate_annotated_pdf",
+            "open_in_acrobat",
+            "notify_macos",
+            "archive_originals",
+        )
+        str_keys = ("name", "action_list_id", "profile_id")
+        with self._lock:
+            for item in self._config.get("folders", []):
+                if item.get("id") == folder_id:
+                    for k in bool_keys:
+                        if k in patch:
+                            item[k] = bool(patch[k])
+                    for k in str_keys:
+                        if k in patch and isinstance(patch[k], str) and patch[k].strip():
+                            item[k] = patch[k].strip()
+                    self._save_config()
+                    self._last_event_ts = time.time()
+                    return dict(item)
+        raise ValueError(f"Hotfolder introuvable : {folder_id}")
+
+    def delete_folder(self, folder_id: str) -> bool:
+        if folder_id == "default":
+            raise ValueError("Le hotfolder principal ne peut pas être supprimé.")
+        with self._lock:
+            folders = self._config.get("folders", [])
+            next_folders = [f for f in folders if f.get("id") != folder_id]
+            if len(next_folders) == len(folders):
+                return False
+            self._config["folders"] = next_folders
+            self._save_config()
+            self._last_event_ts = time.time()
+            return True
 
     def _check_desktop_links(self) -> Tuple[Path, Path, bool]:
         if sys.platform == "win32":
@@ -372,6 +495,7 @@ class HotfolderManager:
                 "current_job": dict(self._current_job) if self._current_job else None,
                 "pending_count": len(self._pending),
                 "last_event_ts": self._last_event_ts,
+                "folders": [self._build_default_folder_dict()] + [dict(f) for f in self._config.get("folders", []) if isinstance(f, dict)],
                 "history": list(self._history),
             }
 
@@ -424,76 +548,83 @@ class HotfolderManager:
             return False
 
     def scan_once(self, require_stability: bool = True) -> List[Dict[str, Any]]:
-        """Scan `input_dir` once and process ready PDF files."""
-        cfg = self.get_config()
-        if not cfg.get("enabled", True):
-            return []
+        """Scan all enabled hotfolder `input_dir` directories once and process ready PDF files."""
         if self.auth_check_fn and not self.auth_check_fn():
             return []
-        if not self.input_dir.exists():
+
+        folders = [f for f in self.list_folders() if f.get("enabled", True)]
+        if not folders:
             return []
 
         now = time.time()
-        candidates: Set[Path] = set()
-        ready_files: List[Path] = []
+        all_candidates: Set[Path] = set()
+        ready_jobs: List[Tuple[Path, Dict[str, Any]]] = []
+        folder_entries: List[Tuple[Dict[str, Any], List[Path]]] = []
 
-        try:
-            entries = sorted(self.input_dir.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            return []
-
-        for entry in entries:
-            name = entry.name
-            # Ignore macOS metadata (Icon\r, .DS_Store), partial downloads, symlinks, and subdirectories
-            if name.startswith(".") or name.startswith("Icon"):
+        for folder in folders:
+            in_dir = Path(folder["input_dir"])
+            if not in_dir.exists():
                 continue
-            if entry.is_symlink() or not entry.is_file():
+            try:
+                entries = sorted(in_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
                 continue
-            if entry.suffix.lower() != ".pdf":
-                continue
-            candidates.add(entry)
+            valid_entries: List[Path] = []
+            for entry in entries:
+                name = entry.name
+                # Ignore macOS metadata (Icon\r, .DS_Store), partial downloads, symlinks, and subdirectories
+                if name.startswith(".") or name.startswith("Icon"):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.suffix.lower() != ".pdf":
+                    continue
+                all_candidates.add(entry)
+                valid_entries.append(entry)
+            folder_entries.append((folder, valid_entries))
 
         with self._lock:
             # Prune files that disappeared before processing
             for old_path in list(self._pending.keys()):
-                if old_path not in candidates:
+                if old_path not in all_candidates:
                     self._pending.pop(old_path, None)
 
-            for path in candidates:
-                if path in self._in_progress:
-                    continue
-                if not require_stability:
+            for folder, valid_entries in folder_entries:
+                for path in valid_entries:
+                    if path in self._in_progress:
+                        continue
+                    if not require_stability:
+                        self._pending.pop(path, None)
+                        self._in_progress.add(path)
+                        ready_jobs.append((path, folder))
+                        continue
+
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    sig = (st.st_size, st.st_mtime_ns)
+                    prev = self._pending.get(path)
+                    if prev is None:
+                        self._pending[path] = (sig[0], sig[1], now)
+                        continue
+
+                    prev_size, prev_mtime, first_seen = prev
+                    if sig[0] <= 0 or (sig[0], sig[1]) != (prev_size, prev_mtime):
+                        self._pending[path] = (sig[0], sig[1], first_seen)
+                        continue
+
+                    if not self._has_pdf_header(path) and (now - first_seen) < 10.0:
+                        continue
+
                     self._pending.pop(path, None)
                     self._in_progress.add(path)
-                    ready_files.append(path)
-                    continue
-
-                try:
-                    st = path.stat()
-                except OSError:
-                    continue
-                sig = (st.st_size, st.st_mtime_ns)
-                prev = self._pending.get(path)
-                if prev is None:
-                    self._pending[path] = (sig[0], sig[1], now)
-                    continue
-
-                prev_size, prev_mtime, first_seen = prev
-                if sig[0] <= 0 or (sig[0], sig[1]) != (prev_size, prev_mtime):
-                    self._pending[path] = (sig[0], sig[1], first_seen)
-                    continue
-
-                if not self._has_pdf_header(path) and (now - first_seen) < 10.0:
-                    continue
-
-                self._pending.pop(path, None)
-                self._in_progress.add(path)
-                ready_files.append(path)
+                    ready_jobs.append((path, folder))
 
         results: List[Dict[str, Any]] = []
-        for pdf_path in ready_files:
+        for pdf_path, folder in ready_jobs:
             try:
-                results.append(self.process_file(pdf_path))
+                results.append(self.process_file(pdf_path, folder_cfg=folder))
             finally:
                 with self._lock:
                     self._in_progress.discard(pdf_path)
@@ -507,10 +638,18 @@ class HotfolderManager:
             self._current_job = None
             self._last_event_ts = time.time()
 
-    def process_file(self, pdf_path: Path) -> Dict[str, Any]:
-        """Process a single PDF from `input_dir` and return its history record."""
+    def process_file(self, pdf_path: Path, folder_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Process a single PDF from a hotfolder `input_dir` and return its history record."""
         pdf_path = Path(pdf_path)
-        cfg = self.get_config()
+        cfg = dict(folder_cfg) if folder_cfg is not None else (self.get_folder("default") or self.get_config())
+        folder_id = str(cfg.get("id") or "default")
+        folder_name = str(cfg.get("name") or "Bureau (Principal)")
+        output_dir = Path(cfg.get("output_dir") or self.output_dir)
+        archive_dir = Path(cfg.get("archive_dir") or self.archive_dir)
+        errors_dir = output_dir / "Erreurs"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+
         started_at = time.time()
         ts_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         job_id = f"hf-{int(started_at * 1000)}"
@@ -518,6 +657,8 @@ class HotfolderManager:
         with self._lock:
             self._current_job = {
                 "id": job_id,
+                "folder_id": folder_id,
+                "folder_name": folder_name,
                 "file_name": pdf_path.name,
                 "started_at": ts_iso,
                 "stage": "processing",
@@ -536,7 +677,7 @@ class HotfolderManager:
             prof_id = cfg.get("profile_id", "offset_cmyk_300")
             profile = all_profiles.get(prof_id) or next(iter(all_profiles.values()))
 
-            out_pdf = build_output_pdf_path(self.output_dir, pdf_path.name, suffix="_fixed")
+            out_pdf = build_output_pdf_path(output_dir, pdf_path.name, suffix="_fixed")
             action_res = run_action_list(pdf_path, steps=action_list["steps"], output_path=out_pdf)
 
             analysis = analyze_pdf(out_pdf, profile=profile, include_objects=False)
@@ -544,6 +685,16 @@ class HotfolderManager:
             summary = analysis.get("summary", {})
             errors = int(summary.get("errors", 0))
             warnings = int(summary.get("warnings", 0))
+
+            route_sub: Optional[str] = None
+            dest_dir = output_dir
+            if cfg.get("route_by_status"):
+                route_sub = "Conformes" if status == "PASSED" else ("Alertes" if status == "WARNING" else "Erreurs")
+                dest_dir = output_dir / route_sub
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                routed_pdf = _unique_dest_path(dest_dir, out_pdf.name)
+                shutil.move(str(out_pdf), str(routed_pdf))
+                out_pdf = routed_pdf
 
             html_path: Optional[Path] = None
             if cfg.get("generate_html_report"):
@@ -561,7 +712,7 @@ class HotfolderManager:
             archived_path: Optional[Path] = None
             if cfg.get("archive_originals", True):
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                archived_path = _unique_dest_path(self.archive_dir, f"{stamp}_{pdf_path.name}")
+                archived_path = _unique_dest_path(archive_dir, f"{stamp}_{pdf_path.name}")
                 shutil.move(str(pdf_path), str(archived_path))
             else:
                 pdf_path.unlink(missing_ok=True)
@@ -573,14 +724,18 @@ class HotfolderManager:
                     pass
 
             if cfg.get("notify_macos", True) and self.notify_fn:
+                dest_lbl = f"Sortie/{route_sub}" if route_sub else "Sortie"
                 self.notify_fn(
-                    "PrintGuard Pro — Hotfolder",
+                    f"PrintGuard Pro — {folder_name}",
                     out_pdf.name,
-                    f"Prêt dans Sortie ({status} · {errors} err, {warnings} alertes)",
+                    f"Prêt dans {dest_lbl} ({status} · {errors} err, {warnings} alertes)",
                 )
 
             record = {
                 "id": job_id,
+                "folder_id": folder_id,
+                "folder_name": folder_name,
+                "route_folder": route_sub,
                 "source_name": pdf_path.name,
                 "output_name": out_pdf.name,
                 "output_path": str(out_pdf),
@@ -606,16 +761,16 @@ class HotfolderManager:
             moved_err: Optional[Path] = None
             if pdf_path.exists():
                 try:
-                    moved_err = _unique_dest_path(self.errors_dir, pdf_path.name)
+                    moved_err = _unique_dest_path(errors_dir, pdf_path.name)
                     shutil.move(str(pdf_path), str(moved_err))
                 except Exception:
                     moved_err = pdf_path
 
             try:
-                self.errors_dir.mkdir(parents=True, exist_ok=True)
-                err_txt = _unique_dest_path(self.errors_dir, f"{pdf_path.stem}_erreur.txt")
+                errors_dir.mkdir(parents=True, exist_ok=True)
+                err_txt = _unique_dest_path(errors_dir, f"{pdf_path.stem}_erreur.txt")
                 err_txt.write_text(
-                    f"Date : {ts_iso}\nFichier : {pdf_path.name}\nErreur : {err_msg}\n",
+                    f"Date : {ts_iso}\nHotfolder : {folder_name}\nFichier : {pdf_path.name}\nErreur : {err_msg}\n",
                     encoding="utf-8",
                 )
             except Exception:
@@ -623,13 +778,16 @@ class HotfolderManager:
 
             if cfg.get("notify_macos", True) and self.notify_fn:
                 self.notify_fn(
-                    "PrintGuard Pro — Erreur Hotfolder",
+                    f"PrintGuard Pro — Erreur {folder_name}",
                     pdf_path.name,
                     f"Déplacé vers Sortie/Erreurs : {err_msg[:90]}",
                 )
 
             record = {
                 "id": job_id,
+                "folder_id": folder_id,
+                "folder_name": folder_name,
+                "route_folder": "Erreurs",
                 "source_name": pdf_path.name,
                 "output_name": moved_err.name if moved_err else pdf_path.name,
                 "output_path": str(moved_err) if moved_err else None,

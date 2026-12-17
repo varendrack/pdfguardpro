@@ -161,7 +161,11 @@ def _clamp_cmyk_pil_tac(pil_cmyk: Image.Image, max_tac: float = 300.0) -> Image.
         for ch in range(4):
             pct[:, :, ch] = np.where(over_k, pct[:, :, ch] * scale_all, pct[:, :, ch])
     out_arr = np.clip(pct * (255.0 / 100.0), 0, 255).astype(np.uint8)
-    return Image.fromarray(out_arr, mode="CMYK")
+    return Image.frombytes(
+        "CMYK",
+        (out_arr.shape[1], out_arr.shape[0]),
+        np.ascontiguousarray(out_arr, dtype=np.uint8).tobytes(),
+    )
 
 
 def _get_rgb_to_cmyk_transform(profile_id: str) -> Optional[ImageCms.ImageCmsTransform]:
@@ -295,7 +299,8 @@ def convert_pil_rgb_to_cmyk(pil_rgb: Image.Image, profile_id: str) -> Tuple[Imag
     m_out = np.clip((m - k_out) / denom, 0.0, 1.0)
     y_out = np.clip((y - k_out) / denom, 0.0, 1.0)
     out = np.stack([c_out, m_out, y_out, k_out], axis=2)
-    cmyk = Image.fromarray(np.clip(out * 255.0, 0, 255).astype(np.uint8), mode="CMYK")
+    out_u8 = np.ascontiguousarray(np.clip(out * 255.0, 0, 255).astype(np.uint8))
+    cmyk = Image.frombytes("CMYK", (out_u8.shape[1], out_u8.shape[0]), out_u8.tobytes())
     return (_clamp_cmyk_pil_tac(cmyk, max_tac=max_tac), False)
 
 

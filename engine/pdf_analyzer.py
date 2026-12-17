@@ -939,6 +939,8 @@ def analyze_pdf(
                     "FONT_NOT_EMBEDDED",
                     f"Page {page_num} : Police non incorporée « {clean_name} » ({f_type}).",
                     page_num=page_num,
+                    fixable=True,
+                    suggested_action="outline_fonts",
                 )
             if not rules.get("allow_type3_fonts", False) and f_type == "Type3":
                 add_issue(
@@ -947,6 +949,8 @@ def analyze_pdf(
                     "TYPE3_FONT",
                     f"Page {page_num} : Police Type 3 détectée « {clean_name} » (risque de rastérisation au RIP).",
                     page_num=page_num,
+                    fixable=True,
+                    suggested_action="outline_fonts",
                 )
 
         # 5. Text spans & Objects
@@ -956,6 +960,9 @@ def analyze_pdf(
         rich_black_flagged = 0
         rgb_text_flagged = 0
         tiny_text_flagged = 0
+        safe_margin_flagged = 0
+        safe_margin_mm = float(rules.get("safe_margin_mm", 0.0))
+        safe_margin_pt = safe_margin_mm * 72.0 / 25.4
         min_text_pt = float(rules.get("min_text_pt", 5.0))
         rich_black_max_pt = float(rules.get("rich_black_max_pt", 14.0))
 
@@ -971,6 +978,35 @@ def analyze_pdf(
                     size_pt = round(float(span.get("size", 0.0)), 2)
                     rgb = _color_int_to_rgb01(int(span.get("color", 0)))
                     bbox = fitz.Rect(span.get("bbox", (0, 0, 0, 0)))
+
+                    if (
+                        has_trim
+                        and safe_margin_mm > 0
+                        and safe_margin_flagged < 5
+                        and bbox.width > 0
+                        and bbox.height > 0
+                        and bbox.x0 >= trimbox_disp.x0 - 0.5
+                        and bbox.y0 >= trimbox_disp.y0 - 0.5
+                        and bbox.x1 <= trimbox_disp.x1 + 0.5
+                        and bbox.y1 <= trimbox_disp.y1 + 0.5
+                    ):
+                        min_edge_pt = min(
+                            bbox.x0 - trimbox_disp.x0,
+                            trimbox_disp.x1 - bbox.x1,
+                            bbox.y0 - trimbox_disp.y0,
+                            trimbox_disp.y1 - bbox.y1,
+                        )
+                        if min_edge_pt < (safe_margin_pt - 0.5):
+                            safe_margin_flagged += 1
+                            add_issue(
+                                "warning",
+                                "Zone tranquille",
+                                "SAFE_MARGIN_VIOLATION",
+                                f"Page {page_num} : Texte trop proche du bord de coupe ({pt_to_mm(min_edge_pt)} mm < {safe_margin_mm} mm) : « {txt[:28]} ».",
+                                page_num=page_num,
+                                bbox_pt=rect_to_pt(bbox),
+                                details={"margin_mm": pt_to_mm(min_edge_pt), "required_mm": safe_margin_mm},
+                            )
 
                     if collect_objs and len(page_texts) < 250:
                         page_texts.append(
@@ -1226,9 +1262,52 @@ def analyze_pdf(
                 page_num=page_num,
             )
 
+        page_barcodes: List[Dict[str, Any]] = []
+        if rules.get("check_barcodes") and (raw_drawings or raw_img_infos):
+            try:
+                from engine.barcode_checker import detect_page_barcodes
+                page_barcodes = detect_page_barcodes(doc, page_num)
+                for bc in page_barcodes:
+                    bc_label = "QR code" if bc["kind"] == "qr_2d" else "Code-barres 1D"
+                    if not bc["is_pure_black"]:
+                        add_issue(
+                            "error",
+                            "Codes-barres & QR",
+                            "BARCODE_NOT_PURE_BLACK",
+                            f"Page {page_num} : {bc_label} ({bc['colorspace']}) non composé en 100 % Noir pur — risque de décalage au repérage.",
+                            page_num=page_num,
+                            bbox_pt=bc["bbox_pt"],
+                            fixable=True,
+                            suggested_action="fix_barcodes_pure_black",
+                        )
+                    elif bc["source"] == "vector" and not bc["is_overprint"]:
+                        add_issue(
+                            "warning",
+                            "Codes-barres & QR",
+                            "BARCODE_KNOCKOUT",
+                            f"Page {page_num} : {bc_label} vectoriel en défonce (sans surimpression du noir).",
+                            page_num=page_num,
+                            bbox_pt=bc["bbox_pt"],
+                            fixable=True,
+                            suggested_action="fix_barcodes_pure_black",
+                        )
+                    if bc["source"] == "raster" and bc.get("effective_dpi") and float(bc["effective_dpi"]) < 300.0:
+                        add_issue(
+                            "warning",
+                            "Codes-barres & QR",
+                            "BARCODE_LOW_RES",
+                            f"Page {page_num} : {bc_label} image à {bc['effective_dpi']} DPI (< 300 DPI).",
+                            page_num=page_num,
+                            bbox_pt=bc["bbox_pt"],
+                        )
+            except Exception:
+                page_barcodes = []
+
         pages_summary.append(
             {
                 "page": page_num,
+                "safe_margin_mm": safe_margin_mm,
+                "barcodes": page_barcodes,
                 "rotation": page.rotation,
                 "display_rect_pt": rect_to_pt(page.rect),
                 "boxes_declared": box_presence,

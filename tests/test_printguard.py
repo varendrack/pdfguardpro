@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 from unittest.mock import patch
 
-from engine import color_profiles
+from engine import __version__, color_profiles
 from engine.action_lists import BUILTIN_ACTION_LISTS, run_action_list
 from engine.hotfolder import HotfolderManager
 from engine.hotfolder_icons import (
@@ -35,6 +35,12 @@ from engine.hotfolder_icons import (
 )
 from engine.inspector_editor import render_page_png, update_page_boxes_mm
 from engine.pdf_analyzer import analyze_pdf
+from engine.pdf_object_editor import (
+    delete_page_elements,
+    edit_page_elements_color,
+    extract_editable_page_objects,
+    register_resource,
+)
 from engine.pin_auth import PinAuthManager, save_pin_config
 from engine.preflight_profiles import BUILTIN_PROFILES
 from engine.report_generator import create_annotated_pdf, create_html_report
@@ -610,6 +616,7 @@ class TestPrintGuardPro(unittest.TestCase):
         r_index = client.get("/")
         self.assertEqual(r_index.status_code, 200)
         html = r_index.get_data(as_text=True)
+        r_index.close()
         self.assertIn('id="operation-loader"', html)
         self.assertIn('id="page-render-loader"', html)
         self.assertIn('id="tab-hotfolder"', html)
@@ -841,7 +848,7 @@ class TestPrintGuardPro(unittest.TestCase):
     def test_update_api_endpoints(self) -> None:
         client = server.app.test_client()
         r_health = client.get("/api/health").get_json()
-        self.assertEqual(r_health["version"], "1.3.0")
+        self.assertEqual(r_health["version"], __version__)
         self.assertEqual(r_health["github_repo"], "varendrack/pdfguardpro")
 
         # Mock update available in server.UPDATER
@@ -1776,6 +1783,1014 @@ class TestPrintGuardPro(unittest.TestCase):
         xs_b = np.where((arr3[py_b, :, 0] > 180) & (arr3[py_b, :, 1] < 140))[0]
         self.assertGreater((xs_b.max() - xs_b.min()) * 72.0 / 300.0, 82.5)
         da.close()
+
+    def test_object_editor_extracts_native_colors_overprint_and_rotated_bbox(self) -> None:
+        pdf_path = self.work / "extract_multi.pdf"
+        doc = fitz.open()
+        # Page 1: CMYK vector, RGB text, Spot PANTONE 485 C 60% with overprint, RGB raster image
+        p1 = doc.new_page(width=300, height=300)
+        cs_xref = doc.get_new_xref()
+        doc.update_object(
+            cs_xref,
+            "[ /Separation /PANTONE#20485#20C /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.95 1 0] /N 1 >> ]",
+        )
+        gs_xref = doc.get_new_xref()
+        doc.update_object(gs_xref, "<< /Type /ExtGState /OP true /op true /OPM 1 >>")
+        register_resource(doc, p1.xref, "ColorSpace", "PGSpot1", f"{cs_xref} 0 R")
+        register_resource(doc, p1.xref, "ExtGState", "PG_OP11", f"{gs_xref} 0 R")
+
+        # Insert image first (gets xref)
+        img = Image.new("RGB", (20, 20), (10, 120, 220))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=95)
+        p1.insert_image(fitz.Rect(20, 200, 80, 260), stream=buf.getvalue())
+        img_name_match = doc.xref_object(p1.xref, compressed=True)
+        # Append explicit vector/text/spot ops to page 1 stream
+        p1.draw_rect(fitz.Rect(20, 20, 100, 70), color=None, fill=(0.0, 1.0, 0.5, 0.0))
+        p1.insert_text((20, 110), "Titre RVB", fontsize=14, color=(0.8, 0.2, 0.1))
+        c_xref = doc.get_new_xref()
+        doc.update_object(c_xref, "<<>>")
+        doc.update_stream(c_xref, b"\nq\n/PGSpot1 cs 0.6 scn /PG_OP11 gs\n120 200 70 60 re f\nQ\n")
+        existing_contents = p1.get_contents()
+        refs = " ".join(f"{cx} 0 R" for cx in existing_contents) + f" {c_xref} 0 R"
+        doc.xref_set_key(p1.xref, "Contents", f"[{refs}]")
+
+        # Page 2: 90 deg rotation + shifted CropBox [5, 10, 195, 290] + green rect
+        p2 = doc.new_page(width=200, height=300)
+        p2.draw_rect(fitz.Rect(10, 20, 110, 80), color=None, fill=(0.0, 1.0, 0.0))
+        p2.set_cropbox(fitz.Rect(5, 10, 195, 290))
+        p2.set_rotation(90)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        res1 = extract_editable_page_objects(pdf_path, 1)
+        els1 = res1["elements"]
+        self.assertGreaterEqual(len(els1), 4)
+        self.assertTrue(any(s["name"] == "PANTONE 485 C" for s in res1["spot_colors"]))
+
+        cmyk_vec = next(e for e in els1 if e["type"] == "vector" and e["fill"] and e["fill"]["mode"] == "CMYK")
+        self.assertEqual(cmyk_vec["fill"]["cmyk_pct"], [0.0, 100.0, 50.0, 0.0])
+
+        rgb_txt = next(e for e in els1 if e["type"] == "text" and "Titre RVB" in e["text"])
+        self.assertEqual(rgb_txt["fill"]["mode"], "RGB")
+        self.assertEqual(rgb_txt["fill"]["rgb_255"], [204, 51, 26])
+
+        spot_vec = next(e for e in els1 if e["type"] == "vector" and e["fill"] and e["fill"]["mode"] == "Spot")
+        self.assertEqual(spot_vec["fill"]["spot_name"], "PANTONE 485 C")
+        self.assertAlmostEqual(spot_vec["fill"]["tint_pct"], 60.0, delta=0.5)
+        self.assertTrue(spot_vec["overprint_fill"])
+
+        img_el = next(e for e in els1 if e["type"] == "image")
+        self.assertIn("RGB", img_el["colorspace"])
+
+        # Page 2 rotated bbox check against rendered pixels
+        res2 = extract_editable_page_objects(pdf_path, 2)
+        vec2 = next(e for e in res2["elements"] if e["type"] == "vector")
+        d_check = fitz.open(str(pdf_path))
+        pix2 = d_check[1].get_pixmap(dpi=72, alpha=False)
+        arr2 = np.frombuffer(pix2.samples, dtype=np.uint8).reshape(pix2.h, pix2.w, 3)
+        ys, xs = np.where((arr2[:, :, 1] > 200) & (arr2[:, :, 0] < 50))
+        d_check.close()
+        self.assertAlmostEqual(vec2["bbox_pt"][0], float(xs.min()), delta=2.0)
+        self.assertAlmostEqual(vec2["bbox_pt"][1], float(ys.min()), delta=2.0)
+        self.assertAlmostEqual(vec2["bbox_pt"][2], float(xs.max() + 1), delta=2.0)
+        self.assertAlmostEqual(vec2["bbox_pt"][3], float(ys.max() + 1), delta=2.0)
+
+    def test_object_editor_isolated_colorimetry_and_overprint_no_leak(self) -> None:
+        src = self.work / "shared_rgb_state.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=300, height=300)
+        cx = doc.get_new_xref()
+        doc.update_object(cx, "<<>>")
+        # Both rects share a single `0.1 0.2 0.9 rg` operator without `q/Q` isolation!
+        stream = (
+            b"0.1 0.2 0.9 rg\n"
+            b"20 200 80 60 re f\n"
+            b"140 200 80 60 re f\n"
+            b"BT /F1 14 Tf 20 120 Td (Hello RGB) Tj ET\n"
+        )
+        doc.update_stream(cx, stream)
+        doc.xref_set_key(p.xref, "Contents", f"{cx} 0 R")
+        f_xref = doc.get_new_xref()
+        doc.update_object(f_xref, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        register_resource(doc, p.xref, "Font", "F1", f"{f_xref} 0 R")
+        doc.save(str(src))
+        doc.close()
+
+        objs = extract_editable_page_objects(src, 1)["elements"]
+        rects = sorted([e for e in objs if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        txt = next(e for e in objs if e["type"] == "text")
+        self.assertEqual(len(rects), 2)
+
+        # 1. Edit ONLY Rect 1 -> CMJN (0, 100, 100, 0) + Surimpression
+        out1 = self.work / "iso_step1.pdf"
+        edit_page_elements_color(
+            src,
+            1,
+            [rects[0]["id"]],
+            {"target": "fill", "change_color": True, "mode": "CMYK", "cmyk": [0, 100, 100, 0], "overprint_mode": "overprint"},
+            output_path=out1,
+        )
+        objs1 = extract_editable_page_objects(out1, 1)["elements"]
+        rects1 = sorted([e for e in objs1 if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(rects1[0]["fill"]["mode"], "CMYK")
+        self.assertEqual(rects1[0]["fill"]["cmyk_pct"], [0.0, 100.0, 100.0, 0.0])
+        self.assertTrue(rects1[0]["overprint_fill"])
+        self.assertEqual(rects1[0]["opm"], 1)
+        # Rect 2 MUST stay original RGB & knockout!
+        self.assertEqual(rects1[1]["fill"]["mode"], "RGB")
+        self.assertEqual(rects1[1]["fill"]["rgb_255"], [26, 51, 230])
+        self.assertFalse(rects1[1]["overprint_fill"])
+
+        # 2. Edit Rect 2 -> Ton direct CutContour 50% + Surimpression
+        out2 = self.work / "iso_step2.pdf"
+        edit_page_elements_color(
+            out1,
+            1,
+            [rects1[1]["id"]],
+            {
+                "target": "fill",
+                "change_color": True,
+                "mode": "Spot",
+                "spot_name": "CutContour",
+                "tint": 50,
+                "alt_cmyk": [0, 100, 0, 0],
+                "overprint_mode": "overprint",
+            },
+            output_path=out2,
+        )
+        ana2 = analyze_pdf(out2, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertIn("CutContour", ana2["summary"]["spot_colors"])
+        objs2 = extract_editable_page_objects(out2, 1)["elements"]
+        rects2 = sorted([e for e in objs2 if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(rects2[1]["fill"]["mode"], "Spot")
+        self.assertEqual(rects2[1]["fill"]["spot_name"], "CutContour")
+        self.assertAlmostEqual(rects2[1]["fill"]["tint_pct"], 50.0, delta=0.5)
+        self.assertTrue(rects2[1]["overprint_fill"])
+
+        # 3. Edit RGB text -> CMJN 100% K + Surimpression (should clear RGB_TEXT_OR_VECTOR)
+        txt2 = next(e for e in objs2 if e["type"] == "text")
+        out3 = self.work / "iso_step3.pdf"
+        edit_page_elements_color(
+            out2,
+            1,
+            [txt2["id"]],
+            {"target": "fill", "change_color": True, "mode": "CMYK", "cmyk": [0, 0, 0, 100], "overprint_mode": "overprint"},
+            output_path=out3,
+        )
+        ana3 = analyze_pdf(out3, BUILTIN_PROFILES["offset_cmyk_300"])
+        codes3 = {i["code"] for i in ana3["issues"]}
+        self.assertNotIn("RGB_TEXT_OR_VECTOR", codes3)
+
+        # 4. Toggle Rect 1 back to Défonce (knockout) without changing color
+        objs3 = extract_editable_page_objects(out3, 1)["elements"]
+        rects3 = sorted([e for e in objs3 if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        out4 = self.work / "iso_step4.pdf"
+        edit_page_elements_color(
+            out3,
+            1,
+            [rects3[0]["id"]],
+            {"target": "fill", "change_color": False, "overprint_mode": "knockout"},
+            output_path=out4,
+        )
+        objs4 = extract_editable_page_objects(out4, 1)["elements"]
+        rects4 = sorted([e for e in objs4 if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        self.assertFalse(rects4[0]["overprint_fill"])
+        self.assertEqual(rects4[0]["fill"]["mode"], "CMYK")
+        self.assertTrue(rects4[1]["overprint_fill"])
+
+        # 5. Convert Rect 1 to RGB (20, 180, 90) and verify rendered pixels
+        out5 = self.work / "iso_step5.pdf"
+        edit_page_elements_color(
+            out4,
+            1,
+            [rects4[0]["id"]],
+            {"target": "fill", "change_color": True, "mode": "RGB", "rgb": [20, 180, 90], "overprint_mode": "unchanged"},
+            output_path=out5,
+        )
+        objs5 = extract_editable_page_objects(out5, 1)["elements"]
+        rects5 = sorted([e for e in objs5 if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(rects5[0]["fill"]["mode"], "RGB")
+        self.assertEqual(rects5[0]["fill"]["rgb_255"], [20, 180, 90])
+        d5 = fitz.open(str(out5))
+        px = d5[0].get_pixmap(dpi=72, alpha=False).pixel(60, 70)
+        d5.close()
+        self.assertGreater(px[1], px[0] + 80)
+        self.assertGreater(px[1], px[2] + 40)
+
+    def test_object_editor_image_color_conversion_and_shared_clone(self) -> None:
+        src = self.work / "shared_img_smask.pdf"
+        rgba = Image.new("RGBA", (30, 30), (200, 40, 40, 160))
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG")
+        doc = fitz.open()
+        p = doc.new_page(width=300, height=300)
+        p.insert_image(fitz.Rect(20, 20, 100, 100), stream=buf.getvalue())
+        img_xref = p.get_image_info(xrefs=True)[0]["xref"]
+        # Place the SAME image XObject xref a second time
+        p.insert_image(fitz.Rect(150, 20, 230, 100), xref=img_xref)
+        doc.save(str(src))
+        doc.close()
+
+        objs = extract_editable_page_objects(src, 1)["elements"]
+        imgs = sorted([e for e in objs if e["type"] == "image"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(len(imgs), 2)
+        self.assertEqual(imgs[0]["xref"], imgs[1]["xref"])
+
+        # Convert ONLY placement 1 to Spot PANTONE 300 C
+        out1 = self.work / "img_spot_clone.pdf"
+        edit_page_elements_color(
+            src,
+            1,
+            [imgs[0]["id"]],
+            {
+                "change_color": True,
+                "mode": "Spot",
+                "spot_name": "PANTONE 300 C",
+                "tint": 80,
+                "alt_cmyk": [100, 44, 0, 0],
+                "overprint_mode": "unchanged",
+            },
+            output_path=out1,
+        )
+        ana1 = analyze_pdf(out1, BUILTIN_PROFILES["offset_cmyk_300"])
+        self.assertIn("PANTONE 300 C", ana1["summary"]["spot_colors"])
+
+        objs1 = extract_editable_page_objects(out1, 1)["elements"]
+        imgs1 = sorted([e for e in objs1 if e["type"] == "image"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(len(imgs1), 2)
+        self.assertIn("PANTONE 300 C", imgs1[0]["colorspace"])
+        self.assertIn("RGB", imgs1[1]["colorspace"])
+        self.assertNotEqual(imgs1[0]["xref"], imgs1[1]["xref"])
+
+        # Verify /SMask preserved on cloned Spot image
+        d1 = fitz.open(str(out1))
+        sm_t, _ = d1.xref_get_key(imgs1[0]["xref"], "SMask")
+        self.assertNotEqual(sm_t, "null")
+        d1.close()
+
+        # Convert placement 2 to CMYK and verify /SMask preserved
+        out2 = self.work / "img_cmyk_clone.pdf"
+        edit_page_elements_color(
+            out1,
+            1,
+            [imgs1[1]["id"]],
+            {"change_color": True, "mode": "CMYK", "overprint_mode": "unchanged"},
+            output_path=out2,
+        )
+        objs2 = extract_editable_page_objects(out2, 1)["elements"]
+        imgs2 = sorted([e for e in objs2 if e["type"] == "image"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(imgs2[1]["colorspace"], "DeviceCMYK")
+        d2 = fitz.open(str(out2))
+        sm_t2, _ = d2.xref_get_key(imgs2[1]["xref"], "SMask")
+        self.assertNotEqual(sm_t2, "null")
+        d2.close()
+
+    def test_object_editor_delete_vector_text_image_and_preserve_clip(self) -> None:
+        src = self.work / "delete_targets.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=400, height=400)
+
+        # Create an image and a Form XObject
+        im = Image.new("RGB", (16, 16), (30, 80, 200))
+        b = io.BytesIO()
+        im.save(b, format="JPEG", quality=90)
+        p.insert_image(fitz.Rect(20, 260, 80, 320), stream=b.getvalue())
+        im_xref = p.get_image_info(xrefs=True)[0]["xref"]
+        p.insert_image(fitz.Rect(120, 260, 180, 320), xref=im_xref)
+
+        form_xref = doc.get_new_xref()
+        doc.update_object(form_xref, "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] >>")
+        doc.update_stream(form_xref, b"0 0 1 0 k 10 10 40 40 re f\n")
+        register_resource(doc, p.xref, "XObject", "Fm1", f"{form_xref} 0 R")
+
+        f_xref = doc.get_new_xref()
+        doc.update_object(f_xref, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        register_resource(doc, p.xref, "Font", "F1", f"{f_xref} 0 R")
+
+        im_res = p.get_image_info(xrefs=True)
+        # Find existing image XObject name(s) from page Resources
+        xo_entries = dict()
+        rt, rv = doc.xref_get_key(p.xref, "Resources/XObject")
+        if rt == "null" and doc.xref_get_key(p.xref, "Resources")[0] == "xref":
+            res_x = int(doc.xref_get_key(p.xref, "Resources")[1].split()[0])
+            _, rv = doc.xref_get_key(res_x, "XObject")
+        # Append a deterministic stream after images
+        c_xref = doc.get_new_xref()
+        doc.update_object(c_xref, "<<>>")
+        extra_stream = (
+            b"\n"
+            # Vector 1 with interleaved `0 1 0 rg` that Vector 2 inherits!
+            b"20 330 60 40 re 0 1 0 rg f\n"
+            b"100 330 60 40 re f\n"
+            # Clipped-and-painted vector (`W f`) followed by an inner blue rect
+            b"q 200 300 80 80 re W f 0 0 1 rg 210 310 60 60 re f Q\n"
+            # Multi-line text inside one BT..ET
+            b"BT /F1 14 Tf 20 200 Td (Line A) Tj 0 -20 Td (Line B) Tj ET\n"
+            # Form XObject vector
+            b"q 1 0 0 1 250 50 cm /Fm1 Do Q\n"
+        )
+        doc.update_stream(c_xref, extra_stream)
+        c_list = p.get_contents()
+        refs = " ".join(f"{cx} 0 R" for cx in c_list) + f" {c_xref} 0 R"
+        doc.xref_set_key(p.xref, "Contents", f"[{refs}]")
+        doc.save(str(src))
+        doc.close()
+
+        objs = extract_editable_page_objects(src, 1)["elements"]
+        vec_green1 = next(e for e in objs if e["type"] == "vector" and abs(e["bbox_pt"][0] - 20) < 2 and abs(e["bbox_pt"][2] - 80) < 2)
+        vec_clip = next(e for e in objs if e["type"] == "vector" and e.get("has_clip"))
+        txt_a = next(e for e in objs if e["type"] == "text" and "Line A" in e["text"])
+        imgs = sorted([e for e in objs if e["type"] == "image"], key=lambda e: e["bbox_pt"][0])
+        form_vec = next(e for e in objs if e["type"] == "vector" and e["is_form"])
+
+        out = self.work / "deleted_ok.pdf"
+        res = delete_page_elements(
+            src,
+            1,
+            [vec_green1["id"], vec_clip["id"], txt_a["id"], imgs[0]["id"], form_vec["id"]],
+            output_path=out,
+        )
+        self.assertEqual(res["deleted_count"], 5)
+
+        d_out = fitz.open(str(out))
+        p_out = d_out[0]
+        full_txt = p_out.get_text()
+        self.assertNotIn("Line A", full_txt)
+        self.assertIn("Line B", full_txt)
+
+        # Second green rect (x in 100..160) must still render green!
+        pix = p_out.get_pixmap(dpi=72, alpha=False)
+        px_v2 = pix.pixel(130, 50)
+        self.assertGreater(px_v2[1], 200)
+        self.assertLess(px_v2[0], 30)
+        # First green rect area (x in 20..80) must be white
+        px_v1 = pix.pixel(50, 50)
+        self.assertEqual(px_v1, (255, 255, 255))
+        # Inner blue rect inside clip (210..270, y_pdf 310..370 -> y_disp 30..90) must stay blue, outer clip region white
+        px_inner = pix.pixel(240, 60)
+        self.assertGreater(px_inner[2], 200)
+        px_clip_outer = pix.pixel(204, 24)
+        self.assertEqual(px_clip_outer, (255, 255, 255))
+        d_out.close()
+
+        objs_after = extract_editable_page_objects(out, 1)["elements"]
+        self.assertEqual(sum(1 for e in objs_after if e["type"] == "image"), 1)
+        self.assertFalse(any(e.get("is_form") for e in objs_after))
+
+    def test_inspector_element_api_endpoints_and_undo(self) -> None:
+        client = server.app.test_client()
+        with open(self.sample_pdf, "rb") as fh:
+            r_up = client.post("/api/upload-pdf", data={"file": (fh, "sample_api.pdf")}, content_type="multipart/form-data")
+        self.assertEqual(r_up.status_code, 200)
+        orig_path = r_up.get_json()["path"]
+
+        r_el = client.get(f"/api/inspector/elements?path={orig_path}&page=1")
+        self.assertEqual(r_el.status_code, 200)
+        els = r_el.get_json()["elements"]
+        self.assertGreater(len(els), 2)
+
+        vec = next(e for e in els if e["type"] == "vector")
+        r_edit = client.post(
+            "/api/inspector/edit-element-color",
+            json={
+                "path": orig_path,
+                "page": 1,
+                "element_ids": [vec["id"]],
+                "color_spec": {
+                    "target": "auto",
+                    "change_color": True,
+                    "mode": "CMYK",
+                    "cmyk": [0, 100, 100, 0],
+                    "overprint_mode": "overprint",
+                },
+            },
+        )
+        self.assertEqual(r_edit.status_code, 200)
+        d_edit = r_edit.get_json()
+        self.assertEqual(d_edit["updated_count"], 1)
+        edited_path = d_edit["output_path"]
+        self.assertIn("elements", d_edit["elements"])
+        self.assertIn("analysis", d_edit)
+
+        txt = next(e for e in d_edit["elements"]["elements"] if e["type"] == "text")
+        r_del = client.post(
+            "/api/inspector/delete-elements",
+            json={"path": edited_path, "page": 1, "element_ids": [txt["id"]]},
+        )
+        self.assertEqual(r_del.status_code, 200)
+        d_del = r_del.get_json()
+        self.assertEqual(d_del["deleted_count"], 1)
+        self.assertLess(len(d_del["elements"]["elements"]), len(d_edit["elements"]["elements"]))
+
+        # Undo back to original uploaded PDF
+        r_undo = client.post("/api/inspector/restore-pdf", json={"path": orig_path, "page": 1})
+        self.assertEqual(r_undo.status_code, 200)
+        d_undo = r_undo.get_json()
+        self.assertEqual(d_undo["output_path"], orig_path)
+        self.assertEqual(len(d_undo["elements"]["elements"]), len(els))
+
+    def test_live_color_and_overprint_preview_endpoint_non_destructive(self) -> None:
+        src = self.work / "preview_op_test.pdf"
+        doc = fitz.open()
+        p = doc.new_page(width=200, height=200)
+        cx = doc.get_new_xref()
+        doc.update_object(cx, "<<>>")
+        # Yellow background + Cyan square on top (knockout by default)
+        doc.update_stream(cx, b"0 0 1 0 k 0 0 200 200 re f\n1 0 0 0 k 50 50 100 100 re f\n")
+        doc.xref_set_key(p.xref, "Contents", f"{cx} 0 R")
+        doc.save(str(src))
+        doc.close()
+
+        raw_before = src.read_bytes()
+        els = extract_editable_page_objects(src, 1)["elements"]
+        cyan_sq = next(e for e in els if abs(e["bbox_pt"][0] - 50.0) < 2.0)
+
+        client = server.app.test_client()
+        with server.STATE_LOCK:
+            server.STATE["active_pdf"] = str(src)
+
+        # 1. Preview Magenta color change without applying
+        r_mag = client.post(
+            "/api/inspector/preview-element-color",
+            json={
+                "path": str(src),
+                "page": 1,
+                "dpi": 72,
+                "element_ids": [cyan_sq["id"]],
+                "color_spec": {
+                    "target": "fill",
+                    "change_color": True,
+                    "mode": "CMYK",
+                    "cmyk": [0, 100, 0, 0],
+                    "overprint_mode": "unchanged",
+                },
+            },
+        )
+        self.assertEqual(r_mag.status_code, 200)
+        self.assertEqual(r_mag.mimetype, "image/png")
+        im_mag = Image.open(io.BytesIO(r_mag.data))
+        px_mag = im_mag.getpixel((100, 100))
+        self.assertGreater(px_mag[0], 180)
+        self.assertGreater(px_mag[2], 100)
+        self.assertLess(px_mag[1], 80)
+
+        # 2. Preview Overprint ONLY (change_color=False) -> Cyan over Yellow renders GREEN!
+        r_op = client.post(
+            "/api/inspector/preview-element-color",
+            json={
+                "path": str(src),
+                "page": 1,
+                "dpi": 72,
+                "element_ids": [cyan_sq["id"]],
+                "color_spec": {
+                    "target": "fill",
+                    "change_color": False,
+                    "overprint_mode": "overprint",
+                },
+            },
+        )
+        self.assertEqual(r_op.status_code, 200)
+        im_op = Image.open(io.BytesIO(r_op.data))
+        px_op = im_op.getpixel((100, 100))
+        self.assertGreater(px_op[1], 130)
+        self.assertLess(px_op[0], 40)
+        self.assertLess(px_op[2], 120)
+
+        # 3. Preview Knockout -> Cyan stays CYAN
+        r_ko = client.post(
+            "/api/inspector/preview-element-color",
+            json={
+                "path": str(src),
+                "page": 1,
+                "dpi": 72,
+                "element_ids": [cyan_sq["id"]],
+                "color_spec": {
+                    "target": "fill",
+                    "change_color": False,
+                    "overprint_mode": "knockout",
+                },
+            },
+        )
+        self.assertEqual(r_ko.status_code, 200)
+        im_ko = Image.open(io.BytesIO(r_ko.data))
+        px_ko = im_ko.getpixel((100, 100))
+        self.assertGreater(px_ko[2], 180)
+
+        # Source PDF on disk and server STATE must be completely untouched
+        self.assertEqual(src.read_bytes(), raw_before)
+        with server.STATE_LOCK:
+            self.assertEqual(server.STATE["active_pdf"], str(src))
+
+    def test_separations_plates_and_ink_probe_api(self) -> None:
+        from PIL import Image
+        import io
+        import numpy as np
+        from engine.pdf_object_editor import register_resource
+
+        src = Path(self.tmp_dir.name) / "sep_probe.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        cs_xref = doc.get_new_xref()
+        doc.update_object(
+            cs_xref,
+            "[ /Separation /PANTONE#20485#20C /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.95 1 0] /N 1 >> ]",
+        )
+        register_resource(doc, page.xref, "ColorSpace", "CSp485", f"{cs_xref} 0 R")
+        stream = (
+            b"q 0.80 0.20 0.00 0.10 k 20 110 70 70 re f Q\n"
+            b"q /CSp485 cs 0.90 scn 110 20 70 70 re f Q\n"
+        )
+        cont_xref = doc.get_new_xref()
+        doc.update_object(cont_xref, "<<>>")
+        doc.update_stream(cont_xref, stream)
+        doc.xref_set_key(page.xref, "Contents", f"{cont_xref} 0 R")
+        doc.save(src)
+        doc.close()
+
+        client = server.app.test_client()
+        r_sep = client.get("/api/inspector/separations", query_string={"path": str(src), "page": 1})
+        self.assertEqual(r_sep.status_code, 200)
+        sep_data = r_sep.get_json()
+        plates = sep_data["plates"]
+        plate_ids = [p["id"] for p in plates]
+        self.assertTrue({"C", "M", "Y", "K"}.issubset(set(plate_ids)))
+        spot_plates = [p for p in plates if p["kind"] == "spot" and "PANTONE 485 C" in p["name"]]
+        self.assertEqual(len(spot_plates), 1)
+        self.assertGreater(spot_plates[0]["max_pct"], 70.0)
+
+        # Probe CMYK rectangle (PDF y 110..180 -> top-down y 20..90)
+        r_p1 = client.get("/api/inspector/ink-probe", query_string={"path": str(src), "page": 1, "x_pt": 55, "y_pt": 55})
+        self.assertEqual(r_p1.status_code, 200)
+        p1 = r_p1.get_json()
+        self.assertGreater(p1["cmyk"]["C"], 70.0)
+        self.assertGreater(p1["cmyk"]["M"], 12.0)
+        self.assertGreater(p1["cmyk"]["K"], 5.0)
+        self.assertGreater(p1["tac_pct"], 95.0)
+
+        # Probe Spot rectangle (PDF y 20..90 -> top-down y 110..180)
+        r_p2 = client.get("/api/inspector/ink-probe", query_string={"path": str(src), "page": 1, "x_pt": 145, "y_pt": 145})
+        self.assertEqual(r_p2.status_code, 200)
+        p2 = r_p2.get_json()
+        matched_spots = [s for s in p2["spots"] if "PANTONE 485 C" in s["name"]]
+        self.assertEqual(len(matched_spots), 1)
+        self.assertGreater(matched_spots[0]["pct"], 80.0)
+
+        # Compare all plates vs isolated Cyan plate film view
+        r_all = client.get("/api/page-image", query_string={"path": str(src), "page": 1, "dpi": 72})
+        r_cyan = client.get(
+            "/api/page-image",
+            query_string={"path": str(src), "page": 1, "dpi": 72, "plates": "C", "plate_gray": "1"},
+        )
+        self.assertEqual(r_all.status_code, 200)
+        self.assertEqual(r_cyan.status_code, 200)
+        arr_all = np.asarray(Image.open(io.BytesIO(r_all.data)).convert("RGB"))
+        arr_cyan = np.asarray(Image.open(io.BytesIO(r_cyan.data)).convert("RGB"))
+        self.assertTrue(np.any(arr_all != arr_cyan))
+        # Spot region on Cyan-only plate must remain blank white (> 245)
+        self.assertGreater(int(arr_cyan[145, 145].min()), 245)
+
+    def test_select_similar_and_isolated_stroke_width_edit(self) -> None:
+        from engine.pdf_object_editor import (
+            edit_page_elements_color,
+            extract_editable_page_objects,
+            find_similar_element_ids,
+            register_resource,
+        )
+
+        src = Path(self.tmp_dir.name) / "similar_stroke.pdf"
+        out = Path(self.tmp_dir.name) / "similar_stroke_out.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=300, height=300)
+        f_helv = doc.get_new_xref()
+        doc.update_object(f_helv, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        f_times = doc.get_new_xref()
+        doc.update_object(f_times, "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>")
+        register_resource(doc, page.xref, "Font", "F1", f"{f_helv} 0 R")
+        register_resource(doc, page.xref, "Font", "F2", f"{f_times} 0 R")
+
+        stream = (
+            b"q 0.2 w 1 0 0 RG 1 0 0 rg 20 220 50 40 re B Q\n"
+            b"q 1.5 w 1 0 0 RG 1 0 0 rg 90 220 50 40 re B Q\n"
+            b"q 0.15 w 0 0 1 RG 160 220 50 40 re S Q\n"
+            b"BT /F1 12 Tf 0 0 0 1 k 20 150 Td (Helv One) Tj ET\n"
+            b"BT /F1 12 Tf 0 0 0 1 k 20 120 Td (Helv Two) Tj ET\n"
+            b"BT /F2 12 Tf 0 0 0 1 k 20 90 Td (Times One) Tj ET\n"
+        )
+        cont_xref = doc.get_new_xref()
+        doc.update_object(cont_xref, "<<>>")
+        doc.update_stream(cont_xref, stream)
+        doc.xref_set_key(page.xref, "Contents", f"{cont_xref} 0 R")
+        doc.save(src)
+        doc.close()
+
+        extracted = extract_editable_page_objects(src, 1)
+        els = extracted["elements"]
+        vecs = sorted([e for e in els if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        self.assertEqual(len(vecs), 3)
+        red1, red2, blue_vec = vecs
+        texts = {e["text"]: e for e in els if e["type"] == "text"}
+
+        sim_color = find_similar_element_ids(els, red1["id"], "color")
+        self.assertEqual(set(sim_color), {red1["id"], red2["id"]})
+
+        sim_cs = find_similar_element_ids(els, red1["id"], "colorspace")
+        self.assertEqual(set(sim_cs), {red1["id"], red2["id"], blue_vec["id"]})
+
+        sim_hair = find_similar_element_ids(els, red1["id"], "hairline")
+        self.assertEqual(set(sim_hair), {red1["id"], blue_vec["id"]})
+
+        sim_font = find_similar_element_ids(els, texts["Helv One"]["id"], "font")
+        self.assertEqual(set(sim_font), {texts["Helv One"]["id"], texts["Helv Two"]["id"]})
+
+        # Isolated stroke width edit ONLY on red1
+        res = edit_page_elements_color(
+            src,
+            page_num=1,
+            element_ids=[red1["id"]],
+            color_spec={
+                "target": "stroke",
+                "change_color": False,
+                "overprint_mode": "unchanged",
+                "stroke_width_pt": 3.5,
+            },
+            output_path=out,
+        )
+        self.assertEqual(res["updated_count"], 1)
+        after = extract_editable_page_objects(out, 1)["elements"]
+        after_vecs = sorted([e for e in after if e["type"] == "vector"], key=lambda e: e["bbox_pt"][0])
+        self.assertAlmostEqual(after_vecs[0]["stroke_pt"], 3.5, places=2)
+        self.assertAlmostEqual(after_vecs[1]["stroke_pt"], 1.5, places=2)
+        self.assertAlmostEqual(after_vecs[2]["stroke_pt"], 0.15, places=2)
+
+    def test_vector_spot_to_cmyk_preserves_vectors_text_and_crop_marks(self) -> None:
+        from engine.pdf_object_editor import register_resource
+
+        src = Path(self.tmp_dir.name) / "spot_vector_src.pdf"
+        out = Path(self.tmp_dir.name) / "spot_vector_out.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=220, height=220)
+        page.set_trimbox(fitz.Rect(10, 10, 210, 210))
+
+        cs_spot = doc.get_new_xref()
+        doc.update_object(
+            cs_spot,
+            "[ /Separation /PANTONE#20185#20C /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.91 0.76 0] /N 1 >> ]",
+        )
+        cs_all = doc.get_new_xref()
+        doc.update_object(
+            cs_all,
+            "[ /Separation /All /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 1 1 1] /N 1 >> ]",
+        )
+        f_helv = doc.get_new_xref()
+        doc.update_object(f_helv, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        register_resource(doc, page.xref, "ColorSpace", "CSspot", f"{cs_spot} 0 R")
+        register_resource(doc, page.xref, "ColorSpace", "CSall", f"{cs_all} 0 R")
+        register_resource(doc, page.xref, "Font", "F1", f"{f_helv} 0 R")
+
+        stream = (
+            b"q /CSspot cs 1 scn 40 120 80 50 re f Q\n"
+            b"BT /F1 14 Tf /CSspot cs 0.8 scn 40 80 Td (SPOT VECTOR TEXT) Tj ET\n"
+            b"q 0.25 w /CSall CS 1 SCN 5 10 m 5 20 l S Q\n"
+        )
+        cont_xref = doc.get_new_xref()
+        doc.update_object(cont_xref, "<<>>")
+        doc.update_stream(cont_xref, stream)
+        doc.xref_set_key(page.xref, "Contents", f"{cont_xref} 0 R")
+        doc.save(src)
+        doc.close()
+
+        result = run_action_list(
+            src,
+            steps=[{"action": "convert_spots_to_cmyk", "params": {}}],
+            output_path=out,
+        )
+        self.assertTrue(out.exists())
+        self.assertIn("vectoriel", " ".join(l["message"] for l in result["logs"]).lower())
+
+        out_doc = fitz.open(out)
+        try:
+            out_page = out_doc[0]
+            self.assertIn("SPOT VECTOR TEXT", out_page.get_text())
+            self.assertGreaterEqual(len(out_page.get_drawings()), 2)
+            self.assertEqual(len(out_page.get_images()), 0)
+            cs_spot_t, _ = out_doc.xref_get_key(out_page.xref, "Resources/ColorSpace/CSspot")
+            self.assertEqual(cs_spot_t, "null")
+            res_cs = out_doc.xref_get_key(out_page.xref, "Resources/ColorSpace")[1]
+            self.assertIn("CSall", res_cs)
+            combined_stream = b"\n".join(out_doc.xref_stream(x) for x in out_page.get_contents())
+            self.assertIn(b"k", combined_stream)
+            self.assertIn(b"/CSall", combined_stream)
+        finally:
+            out_doc.close()
+
+        from engine.inspector_editor import get_page_separations_info
+        seps_after = get_page_separations_info(out, page_num=1)["plates"]
+        self.assertFalse(any("PANTONE 185 C" in p["name"] for p in seps_after))
+
+    def test_multi_hotfolder_and_status_routing_api(self) -> None:
+        import shutil
+        client = server.app.test_client()
+
+        r_add = client.post(
+            "/api/hotfolder/folders",
+            json={
+                "name": "ClientUrgent",
+                "action_list_id": "add_crop_marks_only",
+                "profile_id": "offset_cmyk_300",
+                "route_by_status": True,
+                "enabled": True,
+            },
+        )
+        self.assertEqual(r_add.status_code, 200)
+        folder = r_add.get_json()["folder"]
+        fid = folder["id"]
+        self.assertTrue(Path(folder["input_dir"]).is_dir())
+        self.assertTrue(Path(folder["output_dir"]).is_dir())
+
+        r_upd = client.post(
+            f"/api/hotfolder/folders/{fid}",
+            json={"name": "ClientUrgentV2", "route_by_status": True},
+        )
+        self.assertEqual(r_upd.status_code, 200)
+        self.assertEqual(r_upd.get_json()["folder"]["name"], "ClientUrgentV2")
+
+        # 1) Defective PDF still fails offset_coated_300 after add_crop_marks -> Sortie/Erreurs
+        bad_drop = Path(folder["input_dir"]) / "bad_job.pdf"
+        shutil.copy2(self.sample_pdf, bad_drop)
+        entries_bad = server.HOTFOLDER.scan_once(require_stability=False)
+        self.assertEqual(len(entries_bad), 1)
+        self.assertEqual(entries_bad[0]["folder_id"], fid)
+        self.assertEqual(entries_bad[0]["route_folder"], "Erreurs")
+        self.assertEqual(
+            Path(entries_bad[0]["output_path"]).parent.resolve(),
+            (Path(folder["output_dir"]) / "Erreurs").resolve(),
+        )
+        self.assertTrue(Path(entries_bad[0]["output_path"]).exists())
+
+        # 2) Clean CMYK 300dpi A4 PDF with bleed -> Sortie/Conformes
+        clean_pdf = Path(self.tmp_dir.name) / "clean_ok.pdf"
+        cdoc = fitz.open()
+        w_pt, h_pt = 216 * 72.0 / 25.4, 303 * 72.0 / 25.4
+        cpage = cdoc.new_page(width=w_pt, height=h_pt)
+        mb = cpage.mediabox
+        m = 3.0 * 72.0 / 25.4
+        cpage.set_trimbox(fitz.Rect(mb.x0 + m, mb.y0 + m, mb.x1 - m, mb.y1 - m))
+        cpage.set_bleedbox(mb)
+        cpage.draw_rect(mb, fill=(0.5, 0.0, 0.0, 0.0), color=None)
+        cdoc.save(clean_pdf)
+        cdoc.close()
+
+        clean_drop = Path(folder["input_dir"]) / "clean_job.pdf"
+        shutil.copy2(clean_pdf, clean_drop)
+        entries_ok = server.HOTFOLDER.scan_once(require_stability=False)
+        self.assertEqual(len(entries_ok), 1)
+        self.assertEqual(entries_ok[0]["route_folder"], "Conformes")
+        self.assertEqual(
+            Path(entries_ok[0]["output_path"]).parent.resolve(),
+            (Path(folder["output_dir"]) / "Conformes").resolve(),
+        )
+
+        r_del = client.delete(f"/api/hotfolder/folders/{fid}")
+        self.assertEqual(r_del.status_code, 200)
+        st_after = client.get("/api/hotfolder/status").get_json()
+        self.assertFalse(any(f["id"] == fid for f in st_after.get("folders", [])))
+
+    def test_move_align_elements_and_safe_margin_check(self) -> None:
+        from engine.pdf_object_editor import extract_editable_page_objects, register_resource
+
+        src = Path(self.tmp_dir.name) / "safe_move.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        page.set_trimbox(fitz.Rect(10, 10, 190, 190))
+        page.set_bleedbox(page.mediabox)
+        f_helv = doc.get_new_xref()
+        doc.update_object(f_helv, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        register_resource(doc, page.xref, "Font", "F1", f"{f_helv} 0 R")
+
+        # Text too close to left TrimBox edge (x=12.5 inside Trim x0=10 -> 0.88 mm < 3 mm)
+        # Plus an adjacent CMYK vector box that must stay unmoved when moving the text
+        stream = (
+            b"BT /F1 12 Tf 0 0 0 1 k 12.5 160 Td (Trop proche) Tj ET\n"
+            b"q 0 0.8 0 0 k 80 60 40 40 re f Q\n"
+        )
+        cx = doc.get_new_xref()
+        doc.update_object(cx, "<<>>")
+        doc.update_stream(cx, stream)
+        doc.xref_set_key(page.xref, "Contents", f"{cx} 0 R")
+        doc.save(src)
+        doc.close()
+
+        prof = BUILTIN_PROFILES["offset_cmyk_300"]
+        rep_before = analyze_pdf(src, prof, include_objects=False)
+        safe_issues = [i for i in rep_before["issues"] if i["code"] == "SAFE_MARGIN_VIOLATION"]
+        self.assertGreaterEqual(len(safe_issues), 1)
+
+        els_before = extract_editable_page_objects(src, 1)["elements"]
+        txt_el = next(e for e in els_before if e["type"] == "text")
+        vec_el = next(e for e in els_before if e["type"] == "vector")
+        vec_bbox_before = list(vec_el["bbox_pt"])
+
+        client = server.app.test_client()
+        r_safe = client.post(
+            "/api/inspector/move-elements",
+            json={
+                "path": str(src),
+                "page": 1,
+                "profile_id": "offset_cmyk_300",
+                "element_ids": [txt_el["id"]],
+                "align_mode": "safe_inside",
+                "safe_margin_mm": 3.0,
+            },
+        )
+        self.assertEqual(r_safe.status_code, 200)
+        d_safe = r_safe.get_json()
+        self.assertEqual(d_safe["moved_count"], 1)
+        self.assertGreater(d_safe["dx_mm"], 1.5)
+        self.assertEqual(
+            [i for i in d_safe["analysis"]["issues"] if i["code"] == "SAFE_MARGIN_VIOLATION"],
+            [],
+        )
+
+        # Adjacent vector must not have moved
+        els_mid = d_safe["elements"]["elements"]
+        vec_mid = next(e for e in els_mid if e["type"] == "vector")
+        for a, b in zip(vec_bbox_before, vec_mid["bbox_pt"]):
+            self.assertAlmostEqual(a, b, places=1)
+
+        # Explicit delta move in mm on the vector element
+        r_delta = client.post(
+            "/api/inspector/move-elements",
+            json={
+                "path": d_safe["output_path"],
+                "page": 1,
+                "profile_id": "offset_cmyk_300",
+                "element_ids": [vec_mid["id"]],
+                "dx_mm": 5.0,
+                "dy_mm": -3.0,
+            },
+        )
+        self.assertEqual(r_delta.status_code, 200)
+        d_delta = r_delta.get_json()
+        vec_after = next(e for e in d_delta["elements"]["elements"] if e["type"] == "vector")
+        pt_dx = 5.0 * 72.0 / 25.4
+        pt_dy = -3.0 * 72.0 / 25.4
+        self.assertAlmostEqual(vec_after["bbox_pt"][0] - vec_mid["bbox_pt"][0], pt_dx, delta=0.5)
+        self.assertAlmostEqual(vec_after["bbox_pt"][1] - vec_mid["bbox_pt"][1], pt_dy, delta=0.5)
+
+    def test_barcode_and_qr_detection_and_pure_black_fix(self) -> None:
+        from PIL import Image
+        import io
+        import numpy as np
+        from engine.barcode_checker import detect_page_barcodes
+
+        src = Path(self.tmp_dir.name) / "barcodes_rgb.pdf"
+        out = Path(self.tmp_dir.name) / "barcodes_fixed.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=320, height=260)
+        page.set_trimbox(fitz.Rect(15, 15, 305, 245))
+        page.set_bleedbox(page.mediabox)
+
+        # 1) RGB vector 1D barcode (20 thin vertical bars)
+        bar_cmds = [b"q 0 0 0 rg"]
+        for k in range(20):
+            bx = 30 + k * 4.0
+            bw = 1.6 if (k % 2 == 0) else 2.4
+            bar_cmds.append(f"{bx} 170 {bw} 45 re f".encode("latin1"))
+        bar_cmds.append(b"Q\n")
+        cx = doc.get_new_xref()
+        doc.update_object(cx, "<<>>")
+        doc.update_stream(cx, b"\n".join(bar_cmds))
+        doc.xref_set_key(page.xref, "Contents", f"{cx} 0 R")
+
+        # 2) RGB raster 21x21 QR code with genuine 1:1:3:1:1 corner finder patterns
+        qr = np.zeros((21, 21), dtype=np.uint8)
+        def _finder(r0: int, c0: int) -> None:
+            qr[r0 : r0 + 7, c0 : c0 + 7] = 1
+            qr[r0 + 1 : r0 + 6, c0 + 1 : c0 + 6] = 0
+            qr[r0 + 2 : r0 + 5, c0 + 2 : c0 + 5] = 1
+        _finder(0, 0)
+        _finder(0, 14)
+        _finder(14, 0)
+        for idx_t in range(8, 13):
+            qr[6, idx_t] = 1 if idx_t % 2 == 0 else 0
+            qr[idx_t, 6] = 1 if idx_t % 2 == 0 else 0
+        qr[9:19, 9:19] = ((np.indices((10, 10)).sum(axis=0)) % 2 == 0).astype(np.uint8)
+        qr_big = np.repeat(np.repeat(np.where(qr > 0, 0, 255).astype(np.uint8), 4, axis=0), 4, axis=1)
+        rgb_qr = np.stack([qr_big, qr_big, qr_big], axis=2)
+        buf = io.BytesIO()
+        Image.fromarray(rgb_qr).save(buf, format="PNG")
+        page.insert_image(fitz.Rect(160, 40, 244, 124), stream=buf.getvalue())
+
+        doc.save(src)
+        doc.close()
+
+        prof = BUILTIN_PROFILES["offset_cmyk_300"]
+        rep_before = analyze_pdf(src, prof, include_objects=False)
+        bc_errors = [i for i in rep_before["issues"] if i["code"] == "BARCODE_NOT_PURE_BLACK"]
+        self.assertEqual(len(bc_errors), 2)
+
+        result = run_action_list(
+            src,
+            steps=[{"action": "fix_barcodes_pure_black", "params": {}}],
+            output_path=out,
+        )
+        self.assertTrue(out.exists())
+
+        out_doc = fitz.open(out)
+        try:
+            detected_after = detect_page_barcodes(out_doc, 1)
+            self.assertEqual(len(detected_after), 2)
+            for bc in detected_after:
+                self.assertTrue(bc["is_pure_black"], f"Barcode not pure black after fix: {bc}")
+                if bc["source"] == "vector":
+                    self.assertTrue(bc["is_overprint"])
+        finally:
+            out_doc.close()
+
+        rep_after = analyze_pdf(out, prof, include_objects=False)
+        self.assertEqual(
+            [i for i in rep_after["issues"] if i["code"] in ("BARCODE_NOT_PURE_BLACK", "BARCODE_KNOCKOUT")],
+            [],
+        )
+
+    def test_inline_text_edit_and_outline_fonts_vectorization(self) -> None:
+        from engine.pdf_object_editor import extract_editable_page_objects, register_resource
+
+        src = Path(self.tmp_dir.name) / "text_edit_outline.pdf"
+        out_outline = Path(self.tmp_dir.name) / "text_outlined.pdf"
+        doc = fitz.open()
+        page = doc.new_page(width=260, height=180)
+        page.set_trimbox(fitz.Rect(10, 10, 250, 170))
+        page.set_bleedbox(page.mediabox)
+
+        f_helv = doc.get_new_xref()
+        doc.update_object(f_helv, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        cs_spot = doc.get_new_xref()
+        doc.update_object(
+            cs_spot,
+            "[ /Separation /PANTONE#20485#20C /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.95 1 0] /N 1 >> ]",
+        )
+        register_resource(doc, page.xref, "Font", "F1", f"{f_helv} 0 R")
+        register_resource(doc, page.xref, "ColorSpace", "CSspot", f"{cs_spot} 0 R")
+
+        stream = (
+            b"BT /F1 16 Tf 0 0.8 0.8 0 k 30 120 Td (Prix 19 EUR) Tj ET\n"
+            b"BT /F1 16 Tf /CSspot cs 1 scn 30 70 Td (PROMO) Tj ET\n"
+        )
+        cx = doc.get_new_xref()
+        doc.update_object(cx, "<<>>")
+        doc.update_stream(cx, stream)
+        doc.xref_set_key(page.xref, "Contents", f"{cx} 0 R")
+        doc.save(src)
+        doc.close()
+
+        els = extract_editable_page_objects(src, 1)["elements"]
+        prix_el = next(e for e in els if e["type"] == "text" and "Prix 19" in e["text"])
+
+        client = server.app.test_client()
+        r_ed = client.post(
+            "/api/inspector/edit-element-text",
+            json={
+                "path": str(src),
+                "page": 1,
+                "profile_id": "offset_cmyk_300",
+                "element_id": prix_el["id"],
+                "new_text": "Prix 24 EUR",
+            },
+        )
+        self.assertEqual(r_ed.status_code, 200)
+        d_ed = r_ed.get_json()
+        self.assertEqual(d_ed["font_mode"], "preserved")
+        edited_pdf = Path(d_ed["output_path"])
+
+        ed_doc = fitz.open(edited_pdf)
+        try:
+            txt_after = ed_doc[0].get_text()
+            self.assertIn("Prix 24 EUR", txt_after)
+            self.assertIn("PROMO", txt_after)
+            self.assertNotIn("Prix 19 EUR", txt_after)
+        finally:
+            ed_doc.close()
+
+        # Now outline all fonts to crisp Bezier vector paths
+        run_action_list(
+            edited_pdf,
+            steps=[{"action": "outline_fonts", "params": {}}],
+            output_path=out_outline,
+        )
+        self.assertTrue(out_outline.exists())
+        o_doc = fitz.open(out_outline)
+        try:
+            o_page = o_doc[0]
+            self.assertEqual(o_page.get_text().strip(), "")
+            self.assertEqual(o_page.get_fonts(), [])
+            self.assertGreaterEqual(len(o_page.get_drawings()), 10)
+            # Spot color for PROMO must still be preserved in the outlined streams
+            combined = b"\n".join(o_doc.xref_stream(x) for x in o_page.get_contents())
+            self.assertIn(b"/CSspot", combined)
+        finally:
+            o_doc.close()
 
 
 if __name__ == "__main__":

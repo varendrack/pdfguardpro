@@ -25,8 +25,22 @@ from engine.action_lists import (
 )
 from engine.hotfolder import HotfolderManager, build_output_pdf_path
 from engine.hotfolder_icons import setup_hotfolder_desktop
-from engine.inspector_editor import render_page_png, update_page_boxes_mm
+from engine.inspector_editor import (
+    get_page_separations_info,
+    probe_page_ink_at_pt,
+    render_page_png,
+    render_separations_png,
+    update_page_boxes_mm,
+)
 from engine.pdf_analyzer import analyze_pdf, inspect_page_objects
+from engine.pdf_object_editor import (
+    delete_page_elements,
+    edit_page_elements_color,
+    edit_page_text_element,
+    extract_editable_page_objects,
+    move_page_elements,
+    render_color_edit_preview_png,
+)
 from engine.pin_auth import PinAuthManager
 from engine.platform_utils import (
     browse_pdf_dialog,
@@ -39,7 +53,6 @@ from engine.platform_utils import (
     open_path_in_os,
     resolve_pdf_path,
     reveal_in_file_manager,
-    subprocess_no_window_kwargs,
 )
 from engine.preflight_profiles import load_profiles, save_custom_profile
 from engine.report_generator import create_annotated_pdf, create_html_report
@@ -76,6 +89,7 @@ UPDATER = UpdateManager(
 )
 
 app = Flask(__name__, static_folder=str(UI_DIR), static_url_path="")
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
 STATE_LOCK = threading.Lock()
 STATE: Dict[str, Any] = {
@@ -225,7 +239,9 @@ def add_local_cors_headers(resp: Response) -> Response:
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Vary"] = "Origin"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        resp.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
+        resp.headers["Access-Control-Allow-Methods"] = "GET,POST,DELETE,OPTIONS"
+    if request.path == "/" or request.path.endswith((".html", ".js", ".css")):
+        resp.headers["Cache-Control"] = "no-cache"
     return resp
 
 
@@ -472,14 +488,28 @@ def page_image() -> Any:
     dpi = max(72, min(250, int(request.args.get("dpi", 130))))
     tac_overlay = request.args.get("tac", "0") == "1"
     tac_limit = float(request.args.get("tac_limit", 300.0))
+    plates_arg = request.args.get("plates")
+    plate_gray = request.args.get("plate_gray", "0") == "1"
 
-    png_bytes = render_page_png(
-        pdf_path,
-        page_num=page_num,
-        dpi=dpi,
-        tac_overlay=tac_overlay,
-        tac_limit=tac_limit,
-    )
+    if plates_arg is not None:
+        enabled_plates = [p for p in plates_arg.split(",") if p]
+        png_bytes = render_separations_png(
+            pdf_path,
+            page_num=page_num,
+            dpi=dpi,
+            enabled_plates=enabled_plates,
+            plate_gray=plate_gray,
+            tac_overlay=tac_overlay,
+            tac_limit=tac_limit,
+        )
+    else:
+        png_bytes = render_page_png(
+            pdf_path,
+            page_num=page_num,
+            dpi=dpi,
+            tac_overlay=tac_overlay,
+            tac_limit=tac_limit,
+        )
     return Response(png_bytes, mimetype="image/png")
 
 
@@ -756,6 +786,419 @@ def inspector_update_boxes() -> Any:
         raise
 
 
+def _reanalyze_and_extract_elements(
+    pdf_path: Path,
+    page_num: int,
+    profile_id: str,
+    job_id: Optional[str],
+    done_label: str,
+) -> Dict[str, Any]:
+    """Re-run preflight + editable element extraction after an inspector edit and update STATE."""
+    profiles = load_profiles(PROFILES_DIR)
+    profile = profiles.get(profile_id) or next(iter(profiles.values()))
+    _set_job_progress(
+        job_id,
+        active=True,
+        workflow="fix",
+        stage="reanalyzing",
+        label="Re-contrôle prépresse après modification…",
+        detail=pdf_path.name,
+        step_index=1,
+        total_steps=1,
+        percent=70,
+    )
+    new_analysis = analyze_pdf(
+        pdf_path,
+        profile=profile,
+        include_objects=True,
+        progress_cb=lambda ev: _set_job_progress(
+            job_id,
+            active=True,
+            workflow="fix",
+            stage="reanalyzing",
+            label=ev.get("label", "Re-contrôle prépresse…"),
+            detail=ev.get("detail", ""),
+            step_index=1,
+            total_steps=1,
+            percent=min(96, 70 + int((float(ev.get("percent", 0)) / 100.0) * 26)),
+        ),
+    )
+    elements_data = extract_editable_page_objects(pdf_path, page_num)
+    with STATE_LOCK:
+        STATE["active_pdf"] = str(pdf_path)
+        STATE["last_analysis"] = new_analysis
+    _set_job_progress(
+        job_id,
+        active=False,
+        workflow="fix",
+        stage="done",
+        label=done_label,
+        detail=pdf_path.name,
+        percent=100,
+    )
+    return {"analysis": new_analysis, "elements": elements_data}
+
+
+@app.route("/api/inspector/elements", methods=["GET"])
+def inspector_elements_endpoint() -> Any:
+    with STATE_LOCK:
+        raw_path = request.args.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return jsonify({"error": "Aucun PDF actif."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return jsonify({"error": "PDF introuvable."}), 404
+    page_num = int(request.args.get("page", 1))
+    return jsonify(extract_editable_page_objects(pdf_path, page_num))
+
+
+@app.route("/api/inspector/separations", methods=["GET"])
+def inspector_separations_endpoint() -> Any:
+    with STATE_LOCK:
+        raw_path = request.args.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return jsonify({"error": "Aucun PDF actif."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return jsonify({"error": "PDF introuvable."}), 404
+    page_num = int(request.args.get("page", 1))
+    return jsonify(get_page_separations_info(pdf_path, page_num=page_num))
+
+
+@app.route("/api/inspector/ink-probe", methods=["GET"])
+def inspector_ink_probe_endpoint() -> Any:
+    with STATE_LOCK:
+        raw_path = request.args.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return jsonify({"error": "Aucun PDF actif."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return jsonify({"error": "PDF introuvable."}), 404
+    page_num = int(request.args.get("page", 1))
+    try:
+        raw_x = request.args.get("x")
+        if raw_x is None:
+            raw_x = request.args.get("x_pt")
+        raw_y = request.args.get("y")
+        if raw_y is None:
+            raw_y = request.args.get("y_pt")
+        x_pt = float(raw_x if raw_x is not None else 0.0)
+        y_pt = float(raw_y if raw_y is not None else 0.0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Coordonnées invalides."}), 400
+    return jsonify(probe_page_ink_at_pt(pdf_path, page_num=page_num, x_pt=x_pt, y_pt=y_pt))
+
+
+@app.route("/api/inspector/preview-element-color", methods=["POST"])
+def inspector_preview_element_color() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    with STATE_LOCK:
+        raw_path = payload.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return jsonify({"error": "Aucun PDF actif."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return jsonify({"error": "PDF introuvable."}), 404
+
+    element_ids = payload.get("element_ids")
+    color_spec = payload.get("color_spec")
+    if not isinstance(element_ids, list) or not element_ids:
+        return jsonify({"error": "Aucun élément sélectionné."}), 400
+    if not isinstance(color_spec, dict):
+        return jsonify({"error": "Paramètres colorimétriques invalides."}), 400
+
+    page_num = int(payload.get("page", 1))
+    dpi = max(72, min(200, int(payload.get("dpi", 130))))
+    tac_overlay = bool(payload.get("tac", False))
+    tac_limit = float(payload.get("tac_limit", 300.0))
+
+    try:
+        png_bytes = render_color_edit_preview_png(
+            pdf_path,
+            page_num=page_num,
+            element_ids=[str(eid) for eid in element_ids],
+            color_spec=color_spec,
+            dpi=dpi,
+            tac_overlay=tac_overlay,
+            tac_limit=tac_limit,
+        )
+        resp = Response(png_bytes, mimetype="image/png")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/inspector/edit-element-color", methods=["POST"])
+def inspector_edit_element_color() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    job_id = payload.get("job_id")
+    with STATE_LOCK:
+        raw_path = payload.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return jsonify({"error": "Aucun PDF actif."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return jsonify({"error": "PDF introuvable."}), 404
+
+    element_ids = payload.get("element_ids")
+    color_spec = payload.get("color_spec")
+    if not isinstance(element_ids, list) or not element_ids:
+        return jsonify({"error": "Aucun élément sélectionné."}), 400
+    if not isinstance(color_spec, dict):
+        return jsonify({"error": "Paramètres colorimétriques invalides."}), 400
+
+    page_num = int(payload.get("page", 1))
+    profile_id = payload.get("profile_id", "offset_cmyk_300")
+    _set_job_progress(
+        job_id,
+        active=True,
+        workflow="fix",
+        stage="saving",
+        label=f"Modification colorimétrique ({len(element_ids)} élément(s))…",
+        detail=pdf_path.name,
+        step_index=0,
+        total_steps=1,
+        percent=35,
+    )
+    try:
+        res = edit_page_elements_color(
+            pdf_path,
+            page_num=page_num,
+            element_ids=[str(eid) for eid in element_ids],
+            color_spec=color_spec,
+            output_path=_resolve_default_output_path(pdf_path, "_edited"),
+        )
+        out_pdf = Path(res["output_path"])
+        post = _reanalyze_and_extract_elements(out_pdf, page_num, profile_id, job_id, "Colorimétrie appliquée")
+        return jsonify(
+            {
+                "output_path": str(out_pdf),
+                "updated_count": res["updated_count"],
+                "updated_bboxes": res["updated_bboxes"],
+                "analysis": post["analysis"],
+                "elements": post["elements"],
+            }
+        )
+    except ValueError as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Modification impossible", detail=str(exc))
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Erreur colorimétrique", detail=str(exc))
+        raise
+
+
+@app.route("/api/inspector/delete-elements", methods=["POST"])
+def inspector_delete_elements() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    job_id = payload.get("job_id")
+    with STATE_LOCK:
+        raw_path = payload.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return jsonify({"error": "Aucun PDF actif."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return jsonify({"error": "PDF introuvable."}), 404
+
+    element_ids = payload.get("element_ids")
+    if not isinstance(element_ids, list) or not element_ids:
+        return jsonify({"error": "Aucun élément sélectionné à supprimer."}), 400
+
+    page_num = int(payload.get("page", 1))
+    profile_id = payload.get("profile_id", "offset_cmyk_300")
+    _set_job_progress(
+        job_id,
+        active=True,
+        workflow="fix",
+        stage="saving",
+        label=f"Suppression de {len(element_ids)} élément(s) (page {page_num})…",
+        detail=pdf_path.name,
+        step_index=0,
+        total_steps=1,
+        percent=35,
+    )
+    try:
+        res = delete_page_elements(
+            pdf_path,
+            page_num=page_num,
+            element_ids=[str(eid) for eid in element_ids],
+            output_path=_resolve_default_output_path(pdf_path, "_edited"),
+        )
+        out_pdf = Path(res["output_path"])
+        post = _reanalyze_and_extract_elements(out_pdf, page_num, profile_id, job_id, "Élément(s) supprimé(s)")
+        return jsonify(
+            {
+                "output_path": str(out_pdf),
+                "deleted_count": res["deleted_count"],
+                "deleted_ids": res["deleted_ids"],
+                "analysis": post["analysis"],
+                "elements": post["elements"],
+            }
+        )
+    except ValueError as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Suppression impossible", detail=str(exc))
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Erreur lors de la suppression", detail=str(exc))
+        raise
+
+
+def _resolve_inspector_pdf_input(payload: Dict[str, Any]) -> tuple:
+    with STATE_LOCK:
+        raw_path = payload.get("path") or STATE.get("active_pdf")
+    if not raw_path:
+        return None, (jsonify({"error": "Aucun PDF actif."}), 400)
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists():
+        return None, (jsonify({"error": "PDF introuvable."}), 404)
+    return pdf_path, None
+
+
+@app.route("/api/inspector/move-elements", methods=["POST"])
+def inspector_move_elements() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    job_id = payload.get("job_id")
+    pdf_path, err_resp = _resolve_inspector_pdf_input(payload)
+    if err_resp is not None:
+        return err_resp
+    element_ids = payload.get("element_ids")
+    if not isinstance(element_ids, list) or not element_ids:
+        return jsonify({"error": "Aucun élément sélectionné à déplacer."}), 400
+
+    page_num = int(payload.get("page", 1))
+    profile_id = payload.get("profile_id", "offset_cmyk_300")
+    dx_mm = float(payload.get("dx_mm", 0.0) or 0.0)
+    dy_mm = float(payload.get("dy_mm", 0.0) or 0.0)
+    align_mode = payload.get("align_mode")
+    safe_margin_mm = float(payload.get("safe_margin_mm", 3.0) or 3.0)
+
+    _set_job_progress(
+        job_id,
+        active=True,
+        workflow="fix",
+        stage="saving",
+        label=f"Déplacement / alignement de {len(element_ids)} élément(s)…",
+        detail=pdf_path.name,
+        step_index=0,
+        total_steps=1,
+        percent=35,
+    )
+    try:
+        res = move_page_elements(
+            pdf_path,
+            page_num=page_num,
+            element_ids=[str(eid) for eid in element_ids],
+            dx_mm=dx_mm,
+            dy_mm=dy_mm,
+            align_mode=str(align_mode) if align_mode else None,
+            safe_margin_mm=safe_margin_mm,
+            output_path=_resolve_default_output_path(pdf_path, "_edited"),
+        )
+        out_pdf = Path(res["output_path"])
+        post = _reanalyze_and_extract_elements(out_pdf, page_num, profile_id, job_id, "Élément(s) déplacé(s)")
+        return jsonify(
+            {
+                "output_path": str(out_pdf),
+                "moved_count": res["moved_count"],
+                "dx_mm": res["dx_mm"],
+                "dy_mm": res["dy_mm"],
+                "analysis": post["analysis"],
+                "elements": post["elements"],
+            }
+        )
+    except ValueError as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Déplacement impossible", detail=str(exc))
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Erreur de déplacement", detail=str(exc))
+        raise
+
+
+@app.route("/api/inspector/edit-element-text", methods=["POST"])
+def inspector_edit_element_text() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    job_id = payload.get("job_id")
+    pdf_path, err_resp = _resolve_inspector_pdf_input(payload)
+    if err_resp is not None:
+        return err_resp
+    element_id = str(payload.get("element_id") or "").strip()
+    new_text = payload.get("new_text")
+    if not element_id:
+        return jsonify({"error": "Aucun élément texte sélectionné."}), 400
+    if new_text is None or not str(new_text).strip():
+        return jsonify({"error": "Le texte de remplacement ne peut pas être vide."}), 400
+
+    page_num = int(payload.get("page", 1))
+    profile_id = payload.get("profile_id", "offset_cmyk_300")
+    _set_job_progress(
+        job_id,
+        active=True,
+        workflow="fix",
+        stage="saving",
+        label=f"Modification du texte (page {page_num})…",
+        detail=pdf_path.name,
+        step_index=0,
+        total_steps=1,
+        percent=35,
+    )
+    try:
+        res = edit_page_text_element(
+            pdf_path,
+            page_num=page_num,
+            element_id=element_id,
+            new_text=str(new_text),
+            output_path=_resolve_default_output_path(pdf_path, "_edited"),
+        )
+        out_pdf = Path(res["output_path"])
+        post = _reanalyze_and_extract_elements(out_pdf, page_num, profile_id, job_id, "Texte modifié")
+        return jsonify(
+            {
+                "output_path": str(out_pdf),
+                "updated": res["updated"],
+                "font_mode": res["font_mode"],
+                "old_text": res["old_text"],
+                "new_text": res["new_text"],
+                "analysis": post["analysis"],
+                "elements": post["elements"],
+            }
+        )
+    except ValueError as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Édition texte impossible", detail=str(exc))
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Erreur d'édition texte", detail=str(exc))
+        raise
+
+
+@app.route("/api/inspector/restore-pdf", methods=["POST"])
+def inspector_restore_pdf() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    job_id = payload.get("job_id")
+    raw_path = str(payload.get("path") or "").strip()
+    if not raw_path:
+        return jsonify({"error": "Chemin PDF manquant."}), 400
+    pdf_path = resolve_macos_pdf_path(raw_path)
+    if not pdf_path.exists() or not pdf_path.is_file():
+        return jsonify({"error": f"PDF introuvable : {pdf_path}"}), 404
+    if not _can_read_file(pdf_path):
+        return jsonify({"error": f"Accès refusé au fichier : {pdf_path}"}), 403
+
+    page_num = int(payload.get("page", 1))
+    profile_id = payload.get("profile_id", "offset_cmyk_300")
+    try:
+        post = _reanalyze_and_extract_elements(pdf_path, page_num, profile_id, job_id, "Version restaurée")
+        return jsonify(
+            {
+                "output_path": str(pdf_path),
+                "analysis": post["analysis"],
+                "elements": post["elements"],
+            }
+        )
+    except Exception as exc:
+        _set_job_progress(job_id, active=False, workflow="fix", stage="error", label="Erreur de restauration", detail=str(exc))
+        raise
+
+
 @app.route("/api/open-local-pdf", methods=["POST"])
 def open_local_pdf_endpoint() -> Any:
     """Select an existing local PDF (from native Open panel or Dock drag-and-drop)."""
@@ -994,15 +1437,24 @@ def hotfolder_setup_desktop_endpoint() -> Any:
 def hotfolder_open_endpoint() -> Any:
     payload = request.get_json(force=True, silent=True) or {}
     target = str(payload.get("target", "output")).strip()
+    folder_id = str(payload.get("folder_id") or "default").strip()
+    folder = HOTFOLDER.get_folder(folder_id) or HOTFOLDER.get_folder("default")
+    in_dir = Path(folder["input_dir"]) if folder else HOTFOLDER.input_dir
+    out_dir = Path(folder["output_dir"]) if folder else HOTFOLDER.output_dir
+    arch_dir = Path(folder["archive_dir"]) if folder else HOTFOLDER.archive_dir
+
     if target == "input":
-        open_path_in_os(HOTFOLDER.input_dir, popen_fn=subprocess.Popen)
-        return jsonify({"ok": True, "opened": str(HOTFOLDER.input_dir)})
+        in_dir.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(in_dir, popen_fn=subprocess.Popen)
+        return jsonify({"ok": True, "opened": str(in_dir)})
     if target == "output":
-        open_path_in_os(HOTFOLDER.output_dir, popen_fn=subprocess.Popen)
-        return jsonify({"ok": True, "opened": str(HOTFOLDER.output_dir)})
+        out_dir.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(out_dir, popen_fn=subprocess.Popen)
+        return jsonify({"ok": True, "opened": str(out_dir)})
     if target == "archive":
-        open_path_in_os(HOTFOLDER.archive_dir, popen_fn=subprocess.Popen)
-        return jsonify({"ok": True, "opened": str(HOTFOLDER.archive_dir)})
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(arch_dir, popen_fn=subprocess.Popen)
+        return jsonify({"ok": True, "opened": str(arch_dir)})
     if target == "file":
         raw_path = str(payload.get("path", "")).strip()
         if not raw_path:
@@ -1012,7 +1464,10 @@ def hotfolder_open_endpoint() -> Any:
             return jsonify({"error": "Fichier introuvable."}), 404
         with STATE_LOCK:
             active_pdf = STATE.get("active_pdf")
-        allowed_roots = (HOTFOLDER.root_dir.resolve(), UPLOADS_DIR.resolve())
+        folder_roots = [Path(f["output_dir"]).resolve() for f in HOTFOLDER.list_folders()] + [
+            Path(f["archive_dir"]).resolve() for f in HOTFOLDER.list_folders()
+        ]
+        allowed_roots = [HOTFOLDER.root_dir.resolve(), UPLOADS_DIR.resolve(), *folder_roots]
         is_allowed = any(
             file_path == root or root in file_path.parents
             for root in allowed_roots
@@ -1022,6 +1477,55 @@ def hotfolder_open_endpoint() -> Any:
         reveal_in_file_manager(file_path, popen_fn=subprocess.Popen)
         return jsonify({"ok": True, "opened": str(file_path)})
     return jsonify({"error": f"Cible inconnue : {target}"}), 400
+
+
+@app.route("/api/hotfolder/folders", methods=["POST"])
+def hotfolder_add_folder_endpoint() -> Any:
+    payload = request.get_json(force=True, silent=True) or {}
+    if "action_list_id" in payload:
+        al_id = str(payload["action_list_id"]).strip()
+        if al_id not in load_action_lists(ACTIONS_DIR):
+            return jsonify({"error": f"Liste d'actions introuvable : {al_id}"}), 400
+    if "profile_id" in payload:
+        prof_id = str(payload["profile_id"]).strip()
+        if prof_id not in load_profiles(PROFILES_DIR):
+            return jsonify({"error": f"Profil introuvable : {prof_id}"}), 400
+    try:
+        created = HOTFOLDER.add_folder(payload)
+        st = HOTFOLDER.get_status()
+        st["folder"] = created
+        return jsonify(st)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/hotfolder/folders/<folder_id>", methods=["POST", "DELETE"])
+def hotfolder_folder_item_endpoint(folder_id: str) -> Any:
+    if request.method == "DELETE":
+        try:
+            removed = HOTFOLDER.delete_folder(folder_id)
+            if not removed:
+                return jsonify({"error": "Hotfolder introuvable."}), 404
+            return jsonify(HOTFOLDER.get_status())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    payload = request.get_json(force=True, silent=True) or {}
+    if "action_list_id" in payload:
+        al_id = str(payload["action_list_id"]).strip()
+        if al_id not in load_action_lists(ACTIONS_DIR):
+            return jsonify({"error": f"Liste d'actions introuvable : {al_id}"}), 400
+    if "profile_id" in payload:
+        prof_id = str(payload["profile_id"]).strip()
+        if prof_id not in load_profiles(PROFILES_DIR):
+            return jsonify({"error": f"Profil introuvable : {prof_id}"}), 400
+    try:
+        updated = HOTFOLDER.update_folder(folder_id, payload)
+        st = HOTFOLDER.get_status()
+        st["folder"] = updated
+        return jsonify(st)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
 
 
 @app.route("/api/hotfolder/clear-history", methods=["POST"])

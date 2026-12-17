@@ -163,8 +163,33 @@
             <label class="toggle"><input type="checkbox" id="hf-opt-annotated" /> PDF annoté</label>
             <label class="toggle"><input type="checkbox" id="hf-opt-acrobat" /> <span id="hf-opt-acrobat-label">Ouvrir Acrobat</span></label>
             <label class="toggle"><input type="checkbox" id="hf-opt-notify" checked /> Notifications</label>
+            <label class="toggle" style="grid-column:span 2;"><input type="checkbox" id="hf-opt-route" /> Routage auto (Conformes / Alertes / Erreurs)</label>
           </div>
         </div>
+
+        <details class="disclosure">
+          <summary>Multi-Hotfolders &amp; Routage</summary>
+          <div class="disclosure-body">
+            <div id="hf-custom-list" class="hf-custom-list">
+              <div class="empty-hint">Aucun hotfolder secondaire configuré.</div>
+            </div>
+            <div class="editor-divider"></div>
+            <label class="hf-field">
+              <span>Nom du nouveau hotfolder</span>
+              <input id="hf-new-name" type="text" class="input" placeholder="ex. Grand Format 150 DPI" />
+            </label>
+            <label class="hf-field">
+              <span>Recette</span>
+              <select id="hf-new-action"></select>
+            </label>
+            <label class="hf-field">
+              <span>Profil prépresse</span>
+              <select id="hf-new-profile"></select>
+            </label>
+            <label class="toggle"><input type="checkbox" id="hf-new-route" checked /> Routage auto par verdict</label>
+            <button id="btn-hf-add-folder" type="button" class="btn btn-primary btn-compact full-width">+ Créer ce Hotfolder</button>
+          </div>
+        </details>
 
         <div class="row-between">
           <div class="section-caption" style="margin:0;">Historique récent</div>
@@ -189,9 +214,38 @@
       <div class="canvas-top-legend">
         <span><i class="dot dot-trim"></i> TrimBox</span>
         <span><i class="dot dot-bleed"></i> BleedBox</span>
+        <span><i class="dot dot-safe"></i> Zone sûre</span>
         <span><i class="dot dot-media"></i> MediaBox</span>
         <span><i class="dot dot-err"></i> Anomalie</span>
-        <span class="kbd-hint">Raccourcis : ←/→ page · 0 ajuster · B boîtes · T encrage</span>
+        <span class="kbd-hint">Raccourcis : V sélection · M zone · I pipette · Suppr effacer · ←/→ page</span>
+      </div>
+
+      <div class="selection-toolbar" aria-label="Outils de sélection et d'édition d'éléments">
+        <div class="tool-seg" role="group" aria-label="Outil actif">
+          <button id="tool-select" class="tool-btn active" data-tool="select" title="Sélectionner un élément isolé (V)">↖️ Sélection</button>
+          <button id="tool-marquee" class="tool-btn" data-tool="marquee" title="Sélectionner une zone par rectangle (M)">⬚ Zone</button>
+          <button id="tool-eyedropper" class="tool-btn" data-tool="eyedropper" title="Loupe / Pipette densitomètre CMJN / Tons directs / TAC (I)"><svg class="tool-ico-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="6.5" cy="6.5" r="4.8"/><line x1="6.5" y1="3.5" x2="6.5" y2="9.5"/><line x1="3.5" y1="6.5" x2="9.5" y2="6.5"/><line x1="10.1" y1="10.1" x2="14.2" y2="14.2" stroke-width="2" stroke-linecap="round"/></svg>Pipette</button>
+          <button id="tool-browse" class="tool-btn" data-tool="browse" title="Mode aperçu / navigation">✋ Aperçu</button>
+        </div>
+
+        <div class="toolbar-sep"></div>
+
+        <div class="tool-filter-group" role="group" aria-label="Filtrer par type d'élément">
+          <button class="filter-mini active" data-type-filter="all">Tous</button>
+          <button class="filter-mini" data-type-filter="text">Textes</button>
+          <button class="filter-mini" data-type-filter="vector">Vecteurs</button>
+          <button class="filter-mini" data-type-filter="image">Images</button>
+        </div>
+
+        <div class="toolbar-spacer"></div>
+
+        <div id="selection-status-pill" class="selection-pill hidden">
+          <span id="selection-count-label">1 élément</span>
+          <button id="btn-clear-selection" class="pill-close" type="button" title="Désélectionner (Échap)">✕</button>
+        </div>
+        <button id="btn-compare-toggle" class="btn btn-secondary btn-compact" disabled title="Comparer l'état Avant et Après modification">◧ Avant / Après</button>
+        <button id="btn-toolbar-delete" class="btn btn-danger btn-compact" disabled title="Supprimer les éléments sélectionnés (Suppr)">🗑️ Supprimer</button>
+        <button id="btn-undo-edit" class="btn btn-ghost btn-compact" disabled title="Annuler la dernière modification d'élément (⌘Z)">↩️ Annuler</button>
       </div>
 
       <div class="viewport" id="viewport">
@@ -203,12 +257,43 @@
           </div>
         </div>
         <div id="page-stage" class="page-stage hidden">
-          <img id="page-img" alt="Aperçu PDF" />
+          <img id="page-img" alt="Aperçu PDF" draggable="false" />
+          <div id="compare-before-wrap" class="compare-before-wrap hidden">
+            <img id="page-img-before" alt="Aperçu Avant" draggable="false" />
+          </div>
+          <div id="compare-divider" class="compare-divider hidden" title="Glissez pour comparer Avant / Après">
+            <span class="compare-handle">◀ ▶</span>
+            <span class="compare-tag tag-before">Avant</span>
+            <span class="compare-tag tag-after">Après</span>
+          </div>
           <svg id="page-overlay" xmlns="http://www.w3.org/2000/svg"></svg>
           <div id="page-render-loader" class="page-render-loader hidden" role="status" aria-live="polite">
             <span class="mini-spinner"></span>
             <span id="page-render-label">Rendu de la page…</span>
           </div>
+        </div>
+        <div id="ink-probe-hud" class="ink-probe-hud hidden" aria-live="polite"></div>
+        <div id="ink-loupe" class="ink-loupe hidden" aria-hidden="true">
+          <canvas id="ink-loupe-canvas" width="112" height="112"></canvas>
+          <span class="ink-loupe-ring" id="ink-loupe-ring"></span>
+          <svg class="ink-loupe-reticle" viewBox="0 0 112 112" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="56" cy="56" r="22" fill="none" stroke="rgba(0,0,0,0.65)" stroke-width="2" stroke-dasharray="3 3"/>
+            <circle cx="56" cy="56" r="22" fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="1" stroke-dasharray="3 3"/>
+            <g stroke="rgba(0,0,0,0.8)" stroke-width="2.4" stroke-linecap="round">
+              <line x1="56" y1="10" x2="56" y2="48"/>
+              <line x1="56" y1="64" x2="56" y2="102"/>
+              <line x1="10" y1="56" x2="48" y2="56"/>
+              <line x1="64" y1="56" x2="102" y2="56"/>
+              <rect x="51" y="51" width="10" height="10" fill="none"/>
+            </g>
+            <g stroke="#ffffff" stroke-width="1.1" stroke-linecap="round">
+              <line x1="56" y1="10" x2="56" y2="48"/>
+              <line x1="56" y1="64" x2="56" y2="102"/>
+              <line x1="10" y1="56" x2="48" y2="56"/>
+              <line x1="64" y1="56" x2="102" y2="56"/>
+              <rect x="51" y="51" width="10" height="10" fill="none"/>
+            </g>
+          </svg>
         </div>
       </div>
 
@@ -253,6 +338,7 @@
 
         <div class="dock-group toggles">
           <label class="toggle"><input type="checkbox" id="chk-boxes" checked /> Boîtes</label>
+          <label class="toggle"><input type="checkbox" id="chk-safe" checked /> Zone sûre</label>
           <label class="toggle"><input type="checkbox" id="chk-issues" checked /> Anomalies</label>
           <label class="toggle"><input type="checkbox" id="chk-objects" /> Objets</label>
           <label class="toggle"><input type="checkbox" id="chk-tac" /> TAC</label>
@@ -280,6 +366,23 @@
       </div>
 
       <div class="inspector-section">
+        <details class="disclosure">
+          <summary>Plaques / Séparations</summary>
+          <div class="disclosure-body">
+            <div class="row-between">
+              <label class="toggle" style="font-size:11px;color:var(--text);">
+                <input type="checkbox" id="chk-plate-gray" /> Vue film N&amp;B
+              </label>
+              <button id="btn-plates-all" type="button" class="btn btn-ghost btn-compact" disabled>Tout afficher</button>
+            </div>
+            <div id="separations-list" class="separations-list">
+              <div class="empty-hint">Chargez un PDF pour inspecter les plaques C/M/J/N et tons directs.</div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="inspector-section">
         <div class="section-caption">Boîtes PDF (mm)</div>
         <div id="page-boxes-summary" class="inspector-card">
           <div class="empty-hint">—</div>
@@ -302,9 +405,9 @@
       </div>
 
       <div class="inspector-section">
-        <div class="section-caption">Objet sélectionné</div>
+        <div class="section-caption">Élément sélectionné &amp; Colorimétrie</div>
         <div id="selected-object-box" class="inspector-card">
-          <div class="empty-hint">Cliquez sur un élément de la page (ou activez « Objets ») pour voir ses propriétés.</div>
+          <div class="empty-hint">Cliquez sur un élément de la page avec l’outil Sélection (V) ou tracez une Zone (M) pour modifier sa colorimétrie, sa surimpression ou le supprimer.</div>
         </div>
       </div>
     </aside>
@@ -378,6 +481,10 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js"></script>
+  <script src="/js/state.js"></script>
+  <script src="/js/hotfolder.js"></script>
+  <script src="/js/viewport.js"></script>
+  <script src="/js/inspector.js"></script>
+  <script src="/js/app.js"></script>
 </body>
 </html>

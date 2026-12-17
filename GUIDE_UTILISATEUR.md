@@ -2,13 +2,13 @@
   <img src="docs/assets/logo-printguard.svg" alt="PrintGuard Pro" width="128" />
 </p>
 
-<h1 align="center">Guide Utilisateur — PrintGuard Pro v1.3.0</h1>
+<h1 align="center">Guide Utilisateur — PrintGuard Pro v1.4.0</h1>
 
 <p align="center">
   <em>Version mise en page prête à imprimer ou diffuser : <a href="GUIDE_UTILISATEUR.pdf"><strong>GUIDE_UTILISATEUR.pdf</strong></a></em>
 </p>
 
-**PrintGuard Pro** est une suite complète de contrôle en amont (*Preflight*), de correction automatique par Listes d’Actions, d’inspection visuelle PDF (boîtes, objets, encrage TAC) et de traitement automatique par Hotfolder pour **Adobe Acrobat Pro 26.1** sur **macOS** (Intel `x86_64` et Apple Silicon `arm64`).
+**PrintGuard Pro** est une suite complète de contrôle en amont (*Preflight*), de correction automatique par Listes d’Actions, d’inspection visuelle PDF (boîtes, séparations, loupe densitométrique, encrage TAC, édition isolée d’objets) et de traitement automatique par Hotfolders pour **Adobe Acrobat Pro 26.1** sur **macOS** (Intel `x86_64` et Apple Silicon `arm64`).
 
 Il fonctionne également de manière autonome via son interface web locale **PrintGuard Studio** (`http://127.0.0.1:47821`), sans même avoir besoin d’ouvrir Adobe Acrobat.
 
@@ -29,8 +29,8 @@ Il fonctionne également de manière autonome via son interface web locale **Pri
   - [5.2 Onglet Contrôle (Preflight)](#52-onglet-contrôle-preflight)
   - [5.3 Onglet Actions (Listes d’Actions)](#53-onglet-actions-listes-dactions)
   - [5.4 Onglet Encres](#54-onglet-encres)
-  - [5.5 Aperçu central, calques et raccourcis clavier](#55-aperçu-central-calques-et-raccourcis-clavier)
-  - [5.6 Inspecteur de droite (TAC, Boîtes PDF et Objets)](#56-inspecteur-de-droite-tac-boîtes-pdf-et-objets)
+  - [5.5 Aperçu central, outils interactifs, comparateur et raccourcis clavier](#55-aperçu-central-outils-interactifs-comparateur-et-raccourcis-clavier)
+  - [5.6 Inspecteur de droite (TAC, Séparations, Boîtes PDF et Édition d’objets)](#56-inspecteur-de-droite-tac-séparations-boîtes-pdf-et-édition-dobjets)
 - [6. Automatisation par Hotfolder (Dossiers Bureau)](#6-automatisation-par-hotfolder-dossiers-bureau)
 - [7. Rapports de contrôle et fichiers générés](#7-rapports-de-contrôle-et-fichiers-générés)
 - [8. Gestion du code PIN, sécurité et mises à jour](#8-gestion-du-code-pin-sécurité-et-mises-à-jour)
@@ -167,8 +167,8 @@ En haut de l’écran, la barre d’outils regroupe :
 
 #### Points vérifiés par l’analyseur
 
-- **Boîtes et format :** présence de `TrimBox` et `BleedBox`, vérification de la marge de fond perdu déclarée.
-- **Fond perdu (Bleed) :** détection d’éléments qui touchent le bord de coupe (`TrimBox`) sans déborder dans la zone de fond perdu.
+- **Boîtes, fond perdu et Zone tranquille :** présence de `TrimBox` et `BleedBox`, marge de fond perdu déclarée, détection d’éléments stoppant au bord de coupe et **Zone tranquille (*Safe Margin*)** signalant les textes trop proches du massicot (`< 3 mm` en Offset / PDF/X, `< 5 mm` en Grand Format).
+- **Codes-barres 1D & QR codes :** détection automatique des codes-barres et QR codes (vectoriels ou images), vérification qu’ils sont bien en **100 % Noir pur (`0/0/0/100 K`)** *(et en surimpression pour les vectoriels)* ainsi que de leur résolution (`≥ 300 DPI`), avec correction automatique en un clic.
 - **Images :** résolution effective réelle (DPI), images bitmap 1-bit sous le seuil, déformation non proportionnelle (`DPI X ≠ DPI Y`).
 - **Colorimétrie :** images et tracés/textes en `DeviceRGB` ou `Lab`, présence et nombre de tons directs (*Pantone / Separation*).
 - **Polices et typographie :** polices non incorporées, polices Type 3, texte très petit, petit texte noir en RVB ou noir quadri (au lieu de 100 % K), **texte noir 100 % K en défonce sur fond coloré (`BLACK_TEXT_KNOCKOUT`)** *(actif sur Offset CMJN, PDF/X-1a et PDF/X-4)*.
@@ -221,8 +221,10 @@ Chaque carte propose **`⚡ Exécuter`** *(traite et affiche dans le Studio)* et
    Rastérise les pages en CMJN à 300 DPI pour une compatibilité maximale avec les RIP anciens et PDF/X-1a.
 9. **Optimiser poids fichier (Images 150 DPI)**  
    Rééchantillonne les images haute résolution (> 180 DPI) à 150 DPI et supprime les calques masqués.
-10. **Limiter le taux d'encrage (TAC ≤ 300%)**  
-    Réduit la somme `C+M+J+N` des images CMJN dépassant 300 % d’encrage total.
+11. **Passer Codes-barres & QR en 100 % Noir pur** (`fix_barcodes_only`)  
+    Détecte les codes-barres 1D et QR codes (vectoriels ou images) et les convertit en `0/0/0/100 K` pur avec surimpression sur les barres/modules vectoriels.
+12. **Vectoriser toutes les polices** (`outline_fonts_only`)  
+    Convertit tous les textes du PDF en tracés vectoriels Bézier tout en préservant leur colorimétrie (`CMJN`, `Pantone`, `RVB`) et leur surimpression, et supprime les polices embarquées.
 
 #### Composer une liste d’actions personnalisée
 
@@ -234,7 +236,7 @@ Dépliez **« Composer une liste d’actions personnalisée »** pour assembler 
 
 ![PrintGuard Studio — Listes d’Actions](docs/assets/screen_actions.png)
 
-**Catalogue des 14 étapes disponibles :**
+**Catalogue des 16 étapes disponibles :**
 
 | Action | Rôle et paramètres par défaut |
 | :--- | :--- |
@@ -249,9 +251,11 @@ Dépliez **« Composer une liste d’actions personnalisée »** pour assembler 
 | **Limiter TAC (Encrage images)** (`clamp_tac`) | Plafonne `C+M+J+N` des images CMJN à `max_tac` (300 %). |
 | **Mettre à l'échelle / Centrer (mm)** (`scale_or_center_page`) | Adapte proportionnellement le contenu dans un format cible en mm (défaut A4 `210 × 297 mm`). |
 | **Supprimer calques masqués (OCG)** (`remove_hidden_layers`) | Supprime du flux PDF le contenu des calques actuellement masqués. |
-| **Convertir Tons directs → CMJN** (`convert_spots_to_cmyk`) | Convertit les encres *Separation / Pantone* en équivalent CMJN. |
+| **Convertir Tons directs → CMJN** (`convert_spots_to_cmyk`) | Convertit **100 % en vectoriel** les tracés, textes et images *Separation / Pantone* en CMJN sans rastériser la page, préserve les masques `/SMask` et conserve les traits de coupe `/Separation /All`. |
 | **Renommer un Ton direct** (`rename_spot_color`) | Renomme un ton direct dans les ressources PDF (ex. `Spot1` → `CutContour`). |
 | **Aplatir transparences (CMJN)** (`flatten_transparencies`) | Aplatit les pages avec transparences en CMJN haute résolution (`dpi: 300`). |
+| **Codes-barres / QR → 100% Noir pur + Surimpression** (`fix_barcodes_pure_black`) | Détecte et convertit les codes-barres 1D et QR codes vectoriels/images en noir pur `0/0/0/100 K` (+ surimpression). |
+| **Vectoriser les polices (Courbes)** (`outline_fonts`) | Convertit les glyphes texte en tracés vectoriels Bézier en conservant leur colorimétrie et surimpression natives. |
 
 ---
 
@@ -263,21 +267,32 @@ L’onglet **Encres** dresse l’inventaire technique du document actif :
 
 ---
 
-### 5.5 Aperçu central, calques et raccourcis clavier
+### 5.5 Aperçu central, outils interactifs, comparateur et raccourcis clavier
 
 Au-dessus de la zone de prévisualisation, la légende indique les repères affichés :
 - **Vert (`TrimBox`) :** format fini après massicotage.
 - **Rouge pointillé (`BleedBox`) :** zone de fond perdu.
+- **Turquoise pointillé (`Zone sûre`) :** marge de sécurité intérieure (*Safe Margin*, défaut `3 mm` ou `5 mm` selon profil).
 - **Bleu (`MediaBox`) :** format brut de la page PDF.
 - **Rose / Orange (`Anomalie`) :** zone d’une erreur ou alerte détectée.
+
+Juste sous la légende, la **barre d’outils d’inspection et de sélection** propose :
+- **`↖️ Sélection` (`V`) :** survolez et cliquez sur n’importe quel texte, tracé vectoriel ou image pour l’inspecter et l’éditer. Maintenez `Maj` pour ajouter/retirer des éléments. En cas d’objets superposés, des puces **Sous le curseur** permettent de choisir précisément l’objet ciblé.
+- **`⬚ Zone` (`M`) :** tracez un rectangle sur la page pour sélectionner d’un coup tous les éléments interceptés.
+- **Loupe / Pipette (`I`) :** transforme le curseur en **loupe circulaire grossissante (×4) avec mire de visée bicolore** et anneau colorimétrique. Un panneau flottant affiche en direct les coordonnées en points (`pt`), le pourcentage exact de chaque séparation **`C / M / J / N`**, les **tons directs** actifs et le **TAC total %** (avec alerte si le seuil du profil est dépassé).
+- **`✋ Aperçu` :** navigation pure sans sélection d’objet.
+- **Filtres de type :** **`Tous`**, **`Textes`**, **`Vecteurs`**, **`Images`** pour restreindre la sélection sur la page.
+- **`◧ Avant / Après` :** après toute correction automatique, édition de boîtes, modification colorimétrique ou suppression, active un **comparateur visuel à rideau glissable** permettant de vérifier instantanément la page avant et après modification *(désactivé automatiquement lors d’un `Annuler` vers le fichier d’origine ou à l’ouverture d’un nouveau PDF)*.
+- **`🗑️ Supprimer` (`Suppr`)** et **`↩️ Annuler` (`⌘Z` / `Ctrl+Z`) :** supprime les éléments sélectionnés du flux PDF ou restaure l’état précédent.
 
 Le **dock flottant** en bas de l’aperçu permet de :
 - naviguer entre les pages (`◀` / `▶`) ;
 - ajuster le zoom (`−`, `+`, **`Ajuster`**) ;
 - activer ou masquer les surcouches :
   - **`Boîtes`** : affiche `MediaBox`, `BleedBox` et `TrimBox`.
+  - **`Zone sûre`** : affiche le cadre pointillé de la marge de sécurité intérieure (`3 mm` / `5 mm`).
   - **`Anomalies`** : encadre les anomalies de la page active.
-  - **`Objets`** : rend tous les objets (textes, images, tracés) cliquables sur la page.
+  - **`Objets`** : surligne les contours de tous les objets sélectionnables sur la page.
   - **`TAC`** : superpose la **carte thermique d’encrage** sur l’aperçu (orange/ambre entre `seuil − 30 %` et `seuil`, rouge vif au-dessus du seuil du profil, par défaut `300 %`).
 
 ![PrintGuard Studio — Carte thermique TAC et Inspecteur](docs/assets/screen_tac_inspector.png)
@@ -286,33 +301,46 @@ Le **dock flottant** en bas de l’aperçu permet de :
 
 | Touche | Action |
 | :--- | :--- |
+| `V` | Outil **Sélection** d’élément isolé |
+| `M` | Outil **Sélection par zone** (rectangle) |
+| `I` | Outil **Loupe / Pipette densitométrique** |
+| `Suppr` / `Retour arrière` | Supprimer les éléments sélectionnés |
+| `⌘ + Z` / `Ctrl + Z` | Annuler la dernière édition d’élément |
 | `←` / `→` | Page précédente / Page suivante |
 | `+` ou `=` | Zoom avant |
 | `-` | Zoom arrière |
 | `0` | Ajuster la page à l’écran |
 | `B` | Afficher / masquer les boîtes PDF |
 | `T` | Afficher / masquer la carte thermique d’encrage (TAC) |
-| `Échap` | Fermer le menu `Exporter ▾` |
+| `Échap` | Fermer le menu `Exporter ▾` ou effacer la sélection active |
 
 *(Les raccourcis de navigation sont automatiquement désactivés lorsque vous saisissez du texte dans un champ ou dans la fenêtre PIN.)*
 
 ---
 
-### 5.6 Inspecteur de droite (TAC, Boîtes PDF et Objets)
+### 5.6 Inspecteur de droite (TAC, Séparations, Boîtes PDF et Édition d’objets)
 
-Le panneau de droite affiche les mesures exactes de la **page active** :
+Le panneau de droite regroupe l’inspection et l’édition précise de la **page active** :
 
 1. **Page & Encrage (TAC) :**
    - Jauge visuelle d’encrage maximal avec repère de la limite `300 %` (vert ≤ 270 %, orange > 270 %, rouge > 300 %).
    - Statistiques détaillées : TAC moyen, pourcentage de la surface dépassant la limite, espaces couleur présents, présence de transparences et état de la surimpression.
-2. **Boîtes PDF (mm) & Ajustement manuel :**
+2. **Plaques / Séparations :**
+   - Liste toutes les plaques détectées sur la page (**Cyan**, **Magenta**, **Jaune**, **Noir (K)** et chaque **Ton direct / Pantone**) avec pastille colorée et couverture maximale (`max %`).
+   - Décochez une plaque pour simuler l’impression sans cette encre, cliquez sur **`Solo`** pour isoler une plaque unique, activez **`Vue film N&B`** pour contrôler le séparatif en niveaux de gris façon film de photogravure, ou cliquez sur **`Toutes`** pour tout réafficher.
+3. **Boîtes PDF (mm) & Ajustement manuel :**
    - Résumé des dimensions de `MediaBox`, `TrimBox` et des marges de fond perdu (`G`, `D`, `H`, `B` en mm).
    - Dépliez **« Ajuster les boîtes manuellement »** pour saisir directement en millimètres : `Trim X`, `Trim Y`, `Largeur`, `Hauteur` et `Marge fond perdu` (défaut `3.0 mm`), puis cliquez sur **`✂️ Appliquer sur cette page`**. Le résultat est enregistré dans un nouveau PDF (`_edited.pdf`) dans `PrintGuard - Sortie`.
-3. **Objet sélectionné :**
-   - Cliquez sur n’importe quel élément de la page (ou cochez **`Objets`** dans le dock) pour afficher son type (`IMAGE`, `TEXT`, `VECTOR`), sa position et ses dimensions en mm, ainsi que :
-     - pour une **image** : résolution effective (DPI), dimensions en pixels et espace couleur ;
-     - pour un **texte** : extrait du texte, police et corps en points (`pt`) ;
-     - pour un **vecteur** : épaisseur du filet (`pt`) et opacité de fond/contour.
+4. **Objet sélectionné & Édition isolée :**
+   - Affiche les propriétés de l’élément ou de la sélection multiple (position/dimensions en mm, texte, police/corps, résolution image, espace natif, contour, surimpression/défonce).
+   - **Sélectionner similaires :** sélectionne en un clic les objets de la page partageant les mêmes attributs (**`Même couleur`**, **`Même espace`**, **`Filets fins`** `≤ 0,25 pt` ou **`Même police`**).
+   - **Édition rapide de texte :** lorsqu’un texte isolé est sélectionné, saisissez directement le nouveau texte dans **`Modifier le texte`** puis cliquez sur **`✏️`** (conserve automatiquement la police d’origine sur les polices standard ASCII ou bascule proprement en préservant position, taille, couleur et surimpression).
+   - **Positionnement & Alignement (`mm`) :** décalez la sélection en millimètres (`ΔX`, `ΔY`, flèches rapides **`← 1` / `→ 1` / `↑ 1` / `↓ 1`**) ou alignez-la en un clic sur la `TrimBox` (**`Centrer H`**, **`Centrer V`**, **`Zone sûre`**).
+   - **Colorimétrie isolée :** cochez **`Modifier la couleur`**, choisissez la **Cible** (`Fond`, `Contour`, `Les deux`) et convertissez l’élément en **CMJN**, **RVB**, **Ton direct** (nom Pantone/Spot, teinte `%` et équivalent CMJN) ou **Gris**, sans aucune fuite vers les objets voisins.
+   - **Surimpression / Défonce :** basculez l’élément en **`Défonce`**, **`Surimpression`** (`OP`/`op` + `OPM 1`) ou **`Inchangé`**.
+   - **Épaisseur de filet :** pour les tracés vectoriels, cochez **`Épaisseur filet`** et ajustez l’épaisseur en `pt` de façon isolée.
+   - **Aperçu direct (`👁️`) :** activé par défaut, prévisualise en temps réel sur l’image centrale le rendu exact de vos réglages (couleur, surimpression, épaisseur de filet) avant même d’enregistrer. Le bouton **`↺`** réinitialise vos curseurs et l’aperçu.
+   - Cliquez sur **`🎨 Appliquer`** pour générer le nouveau PDF (`_edited.pdf`) ou sur **`🗑️`** pour supprimer la sélection (annulable avec **`↩️ Annuler`**).
 
 ---
 
@@ -348,8 +376,10 @@ Ouvrez l’onglet **`Hotfolder`** dans la colonne de gauche pour :
 - **Choisir le traitement automatique :**
   - *Recette appliquée à l’arrivée* (toutes les recettes intégrées et personnalisées) ;
   - *Profil de re-contrôle* ;
-  - Options : **`Rapport HTML`**, **`PDF annoté`**, **`Ouvrir Acrobat`** (ouvre automatiquement chaque PDF produit dans Acrobat), **`Notifications`** (alertes macOS).
-- **Consulter l’historique récent :** liste des 50 derniers traitements (statut, durée, recette appliquée) avec bouton **`Effacer`**.
+  - Options : **`Rapport HTML`**, **`PDF annoté`**, **`Ouvrir Acrobat`** (ouvre automatiquement chaque PDF produit dans Acrobat), **`Notifications`** (alertes macOS) et **`Trier Sortie (Conformes / Alertes / Erreurs)`** *(classe automatiquement les fichiers traités dans `Sortie/Conformes/`, `Sortie/Alertes/` ou `Sortie/Erreurs/` selon le résultat du re-contrôle)*.
+- **Multi-Hotfolders (dossiers supplémentaires) :**
+  - Dépliez **« Multi-Hotfolders (dossiers supplémentaires) »** pour créer autant de files de dépôt dédiées que nécessaire (ex. un hotfolder *Client Urgent*, un *FOGRA52*, un *Web 150 DPI*), chacune avec son nom, sa recette, son profil, son option de tri par statut, ses propres boutons **Actif**, **Dépôt**, **Sortie** et **Supprimer** (`~/Library/Application Support/PrintGuardPro/hotfolder/custom/<id>/`).
+- **Consulter l’historique récent :** liste des 50 derniers traitements (dossier source, dossier de routage, statut, durée, recette appliquée) avec bouton **`Effacer`**.
 
 > **Note de sécurité :** lorsque PrintGuard Pro est verrouillé (code PIN non encore saisi sur ce Mac), le Hotfolder suspend le traitement automatique jusqu’au déverrouillage.
 
@@ -366,9 +396,9 @@ Ouvrez l’onglet **`Hotfolder`** dans la colonne de gauche pour :
 - Présente la fiche complète du document (statut global, résumé des boîtes, encrage, polices, tons directs et liste détaillée des anomalies), prête pour impression ou export PDF depuis le navigateur (`Cmd+P`).
 
 ### Emplacement par défaut des fichiers générés
-Toutes les sorties générées par le Studio, Acrobat ou le Hotfolder sont centralisées dans **`PrintGuard - Sortie`** (`~/Library/Application Support/PrintGuardPro/hotfolder/Sortie/`) :
+Toutes les sorties générées par le Studio, Acrobat ou le Hotfolder principal sont centralisées dans **`PrintGuard - Sortie`** (`~/Library/Application Support/PrintGuardPro/hotfolder/Sortie/`, ou dans les sous-dossiers `Conformes/`, `Alertes/` et `Erreurs/` lorsque l’option de tri par statut est activée) :
 - `<nom>_fixed.pdf` : PDF corrigé par une Liste d’Actions.
-- `<nom>_edited.pdf` : PDF dont les boîtes (`TrimBox` / `BleedBox`) ont été modifiées manuellement.
+- `<nom>_edited.pdf` : PDF dont les boîtes (`TrimBox` / `BleedBox`) ou des éléments individuels (colorimétrie, surimpression, épaisseur de filet, suppression) ont été modifiés dans l’inspecteur.
 - `<nom>_preflight_annotated.pdf` : PDF avec annotations de contrôle en amont.
 - `<nom>_preflight_report.html` : rapport HTML imprimable.
 

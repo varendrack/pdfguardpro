@@ -91,7 +91,6 @@ $PyiArgs = @(
     "--hidden-import", "werkzeug",
     "--hidden-import", "jinja2",
     "--hidden-import", "numpy",
-    "--hidden-import", "reportlab",
     "--hidden-import", "certifi",
     "--exclude-module", "tkinter",
     "--exclude-module", "matplotlib",

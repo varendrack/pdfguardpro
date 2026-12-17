@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import fitz
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .color_profiles import (
     COLOR_PROFILES,
@@ -131,6 +131,22 @@ BUILTIN_ACTION_LISTS: Dict[str, Dict[str, Any]] = {
             {"action": "clamp_tac", "params": {"max_tac": 300.0}},
         ],
     },
+    "fix_barcodes_only": {
+        "id": "fix_barcodes_only",
+        "name": "Passer Codes-barres & QR en 100 % Noir pur",
+        "description": "Détecte les codes-barres 1D et QR codes vectoriels/images et les convertit en 0/0/0/100 K (+ surimpression).",
+        "steps": [
+            {"action": "fix_barcodes_pure_black", "params": {}},
+        ],
+    },
+    "outline_fonts_only": {
+        "id": "outline_fonts_only",
+        "name": "Vectoriser toutes les polices",
+        "description": "Convertit l'ensemble des textes du PDF en tracés vectoriels Bézier (supprime la dépendance aux polices).",
+        "steps": [
+            {"action": "outline_fonts", "params": {}},
+        ],
+    },
 }
 
 ACTION_CATALOG: List[Dict[str, Any]] = [
@@ -223,6 +239,18 @@ ACTION_CATALOG: List[Dict[str, Any]] = [
         "label": "Aplatir transparences (CMJN)",
         "description": "Rastérise les pages avec transparences en CMJN haute résolution.",
         "default_params": {"dpi": 300},
+    },
+    {
+        "action": "fix_barcodes_pure_black",
+        "label": "Codes-barres / QR → 100% Noir pur + Surimpression",
+        "description": "Convertit les codes-barres 1D et QR codes (vectoriels et images) en Noir 100% K pur avec surimpression.",
+        "default_params": {},
+    },
+    {
+        "action": "outline_fonts",
+        "label": "Vectoriser les polices (Courbes)",
+        "description": "Convertit les glyphes texte en tracés vectoriels Bézier tout en conservant colorimétrie et surimpression.",
+        "default_params": {},
     },
 ]
 
@@ -1761,17 +1789,19 @@ def _step_remove_hidden_layers(doc: fitz.Document, params: Dict[str, Any]) -> st
 
 
 def _step_convert_spots_to_cmyk(doc: fitz.Document, params: Dict[str, Any]) -> str:
-    converted = 0
-    for xref in range(1, doc.xref_length()):
-        try:
-            obj_str = doc.xref_object(xref, compressed=True)
-            if "/Separation" in obj_str:
-                converted += 1
-        except Exception:
-            continue
-    if converted == 0:
+    from .pdf_object_editor import convert_document_spots_to_cmyk
+
+    spot_names = params.get("spot_names")
+    if isinstance(spot_names, str):
+        spot_names = [s.strip() for s in spot_names.split(",") if s.strip()]
+    res = convert_document_spots_to_cmyk(doc, spot_names=spot_names)
+    if not res["spots_converted"]:
         return "Aucun ton direct à convertir."
-    return _step_flatten_transparencies(doc, {"dpi": 300}) + f" ({converted} séparation(s) convertie(s) en CMJN)."
+    spots_str = ", ".join(res["spots_converted"])
+    return (
+        f"{len(res['spots_converted'])} ton(s) direct(s) converti(s) en CMJN vectoriel "
+        f"({spots_str} · {res['ops_converted']} opérateur(s), {res['images_converted']} image(s))."
+    )
 
 
 def _step_rename_spot_color(doc: fitz.Document, params: Dict[str, Any]) -> str:
@@ -1821,6 +1851,31 @@ def _step_flatten_transparencies(doc: fitz.Document, params: Dict[str, Any]) -> 
     return f"Aplatissement CMJN ({dpi} DPI) effectué sur {doc.page_count} page(s)."
 
 
+def _step_fix_barcodes_pure_black(doc: fitz.Document, params: Dict[str, Any]) -> str:
+    from engine.barcode_checker import fix_document_barcodes_pure_black
+
+    res = fix_document_barcodes_pure_black(doc)
+    total = res["fixed_vector_barcodes"] + res["fixed_raster_barcodes"]
+    if total == 0:
+        return "Aucun code-barres ou QR à corriger (déjà conforme ou absent)."
+    return (
+        f"{total} code(s)-barres / QR converti(s) en 100 % Noir pur (+ surimpression) "
+        f"({res['fixed_vector_barcodes']} vectoriel(s), {res['fixed_raster_barcodes']} image(s))."
+    )
+
+
+def _step_outline_fonts(doc: fitz.Document, params: Dict[str, Any]) -> str:
+    from engine.pdf_object_editor import outline_document_fonts
+
+    res = outline_document_fonts(doc)
+    if res["glyphs_outlined"] == 0:
+        return "Aucun texte actif à vectoriser dans le document."
+    return (
+        f"{res['glyphs_outlined']} glyphe(s) vectorisé(s) en tracés Bézier sur "
+        f"{res['pages_outlined']} page(s) (polices supprimées)."
+    )
+
+
 def _replace_doc(target: fitz.Document, source: fitz.Document) -> None:
     """Replace all pages of `target` with pages from `source` in-memory."""
     while target.page_count > 0:
@@ -1844,6 +1899,8 @@ STEP_HANDLERS: Dict[str, Callable[[fitz.Document, Dict[str, Any]], str]] = {
     "convert_spots_to_cmyk": _step_convert_spots_to_cmyk,
     "rename_spot_color": _step_rename_spot_color,
     "flatten_transparencies": _step_flatten_transparencies,
+    "fix_barcodes_pure_black": _step_fix_barcodes_pure_black,
+    "outline_fonts": _step_outline_fonts,
 }
 
 

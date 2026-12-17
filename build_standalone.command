@@ -43,7 +43,7 @@ for CANDIDATE in \
   "$HOME/Library/Application Support/PrintGuardPro/venv/bin/python" \
   "$PROJECT_DIR/.build_venv/bin/python"; do
   if [[ -n "$CANDIDATE" && -x "$CANDIDATE" ]]; then
-    if "$CANDIDATE" -c "import PyInstaller, fitz, PIL, numpy, flask, reportlab" >/dev/null 2>&1; then
+    if "$CANDIDATE" -c "import PyInstaller, fitz, PIL, numpy, flask" >/dev/null 2>&1; then
       BUILD_PY="$CANDIDATE"
       break
     fi
@@ -98,7 +98,6 @@ PYI_ARGS=(
   --hidden-import werkzeug
   --hidden-import jinja2
   --hidden-import numpy
-  --hidden-import reportlab
   --exclude-module tkinter
   --exclude-module matplotlib
   --exclude-module pytest

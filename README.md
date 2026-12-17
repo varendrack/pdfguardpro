@@ -1,4 +1,4 @@
-# PrintGuard Pro v1.3.0 — Suite Prépresse pour Adobe Acrobat Pro (macOS 26.1) & Standalone (macOS / Windows 64 bits)
+# PrintGuard Pro v1.4.0 — Suite Prépresse pour Adobe Acrobat Pro (macOS 26.1) & Standalone (macOS / Windows 64 bits)
 
 **PrintGuard Pro** est une suite complète de contrôle en amont (*Preflight*), de Listes d’Actions prépresse et d’inspection PDF pour **Adobe Acrobat Pro 26.1** (macOS Intel `x86_64` et Apple Silicon `arm64`), conçue **sans aucun risque de dégrader le logiciel Adobe** et protégée par **code PIN d’activation**.
 
@@ -85,20 +85,22 @@ Lors de l’installation (`install.command`), deux dossiers avec icônes personn
 1. Dès qu’un PDF est déposé dans **`PrintGuard - Dépôt`**, le service d’arrière-plan attend que la copie soit terminée puis exécute la recette et le profil configurés (par défaut : *Préparer pour Impression Offset* + contrôle *Offset CMJN 300 DPI*).
 2. Le PDF corrigé est enregistré dans **`PrintGuard - Sortie`** (sans collision de nom) et une notification macOS vous prévient.
 3. Le PDF original est archivé dans `~/Library/Application Support/PrintGuardPro/hotfolder/Archives/` pour ne jamais être perdu ni retraité en boucle.
-4. En cas de fichier corrompu, il est isolé dans `PrintGuard - Sortie/Erreurs/` avec un fichier `_erreur.txt`.
-5. L’onglet **Hotfolder** dans PrintGuard Studio permet de mettre en pause, choisir la recette automatique, activer les rapports HTML/PDF annotés et consulter l’historique.
+4. En cas de fichier corrompu, il est isolé dans `PrintGuard - Sortie/Erreurs/` avec un fichier `_erreur.txt`. Si l’option **Trier Sortie (Conformes / Alertes / Erreurs)** est cochée, chaque PDF traité est automatiquement classé dans le sous-dossier correspondant à son statut final.
+5. L’onglet **Hotfolder** dans PrintGuard Studio permet de mettre en pause, choisir la recette automatique, activer les rapports HTML/PDF annotés, créer des **Multi-Hotfolders** personnalisés (avec recette/profil dédiés) et consulter l’historique.
 
 ---
 
 ## Fonctionnalités incluses
 1. **Preflight (Contrôle en amont)** :
    - Profils intégrés : *Offset CMJN 300 DPI*, *PDF/X-1a Strict*, *PDF/X-4*, *Grand Format 150 DPI*, *Numérique RVB* (+ profils personnalisés).
-   - Détection : Boîtes PDF (`MediaBox`, `CropBox`, `TrimBox`, `BleedBox`, `ArtBox`), fond perdu insuffisant ou éléments stoppant au bord de coupe, DPI effectif réel des images, espaces couleur (RVB / Lab / Tons directs), polices non incorporées / Type 3, petit texte noir RVB/quadri, filets fins (*hairlines*), surimpression blanche, transparences, et **Taux d’encrage maximal (TAC)** via rendu CMJN.
+   - Détection : Boîtes PDF (`MediaBox`, `CropBox`, `TrimBox`, `BleedBox`, `ArtBox`), fond perdu insuffisant ou éléments stoppant au bord de coupe, **Zone tranquille (*Safe Margin*)**, **Codes-barres 1D & QR codes** (non noir pur, défonce, DPI < 300), DPI effectif réel des images, espaces couleur (RVB / Lab / Tons directs), polices non incorporées / Type 3, petit texte noir RVB/quadri, filets fins (*hairlines*), surimpression blanche, transparences, et **Taux d’encrage maximal (TAC)** via rendu CMJN.
 2. **Rapports visuels** :
    - **PDF annoté natif Acrobat** (`_preflight_annotated.pdf`) : chaque erreur est placée aux coordonnées exactes dans Acrobat (*Commentaires*).
    - **Rapport HTML imprimable** (`_preflight_report.html`).
 3. **Listes d’Actions (Action Lists)** :
-   - Préparation Offset (préserve automatiquement les traits de coupe et fonds perdus existants, ou génère 3 mm si absents), conversion RVB → CMJN, noir pur 100 % K, limitation TAC ≤ 300 %, rééchantillonnage DPI, mise à l’échelle/centrage en mm, calques masqués, tons directs, aplatissement CMJN.
-4. **Inspecteur d’objets & Carte TAC** :
-   - Prévisualisation interactive avec calques Boîtes PDF, Anomalies, Objets cliquables et **Carte thermique d’encrage (TAC)**.
-   - Édition directe des dimensions `TrimBox` et `BleedBox` en mm.
+   - Préparation Offset / FOGRA51 / FOGRA52 (préserve automatiquement les traits de coupe et fonds perdus existants, ou génère 3 mm si absents), conversion RVB → CMJN, noir pur 100 % K + surimpression, limitation TAC ≤ 300 %, rééchantillonnage DPI, mise à l’échelle/centrage en mm, calques masqués, **conversion Tons directs → CMJN 100 % vectorielle** (en préservant `/All` et `/SMask`), **conversion Codes-barres & QR en 100 % Noir pur**, **vectorisation des polices en courbes Bézier**, aplatissement CMJN.
+4. **Inspecteur d’objets, Séparations, Loupe & Comparateur** :
+   - **Loupe densitométrique ×4 avec mire de visée (`I`)** : mesure en direct `C/M/J/N`, tons directs et `TAC%`.
+   - **Visionneuse de plaques / séparations** : activation individuelle, mode **Solo** et **Vue film N&B**.
+   - **Édition isolée d’éléments (`V` / `M`)** : sélection unitaire, par zone ou par attributs similaires (*Même couleur, Même espace, Filets fins, Même police*) ; **édition rapide du texte**, **déplacement en mm & alignement (`Centrer H/V`, `Zone sûre`)**, modification sans fuite d’état de la colorimétrie (CMJN / RVB / Ton direct / Gris), surimpression/défonce et épaisseur de filet, avec **Aperçu direct** non destructif, **Suppression (`Suppr`)** et **Annuler (`⌘Z`)**.
+   - **Comparateur visuel `Avant / Après`** à rideau glissable, repère **Zone sûre**, carte thermique **TAC** et édition des dimensions `TrimBox` et `BleedBox` en mm.

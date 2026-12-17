@@ -1,121 +1,4 @@
-const state = {
-  pdfPath: null,
-  analysis: null,
-  profiles: [],
-  actionLists: [],
-  catalog: [],
-  builderSteps: [],
-  currentPage: 1,
-  zoom: 1.0,
-  autoFitPending: false,
-  issueFilter: "all",
-  currentPageOnly: false,
-  expandedGroups: new Set(),
-  showAllGroups: new Set(),
-  highlightBbox: null,
-  lastAcrobatSyncTs: 0,
-  hotfolder: null,
-  lastHotfolderTs: 0,
-  lastHotfolderJobId: null,
-  updateInfo: null,
-  busy: false,
-  bootstrapped: false,
-  pollerStarted: false,
-  standalone: false,
-  platform: "macos",
-  acrobatInstalled: true,
-  externalViewerName: "Adobe Acrobat",
-  fileManagerName: "Finder",
-  pendingExternalPdf: null,
-  renderToken: 0,
-  activeLoader: null,
-  loaderTimer: null,
-  loaderStartedAt: 0,
-  progressPoller: null,
-  pendingLoaderCloseOnRender: false,
-};
-
-const ACTION_LABELS = {
-  set_page_boxes: "Définir TrimBox & BleedBox",
-  add_bleed_mirror: "Générer fond perdu (Miroir 3 mm)",
-  add_crop_marks: "Ajouter traits de coupe (Hirondelles)",
-  convert_rgb_to_cmyk: "Convertir RVB → CMJN",
-  convert_to_icc_profile: "Convertir profil CMJN (FOGRA51 / FOGRA52)",
-  enforce_black_text: "Forcer texte noir 100% K + Surimpression",
-  overprint_black: "Surimpression du noir 100% K",
-  downsample_images: "Rééchantillonner images (DPI)",
-  clamp_tac: "Limiter taux d'encrage (TAC)",
-  scale_or_center_page: "Mettre à l'échelle / Centrer",
-  remove_hidden_layers: "Supprimer calques masqués (OCG)",
-  convert_spots_to_cmyk: "Convertir Tons directs → CMJN",
-  rename_spot_color: "Renommer un Ton direct",
-  flatten_transparencies: "Aplatir transparences (CMJN)",
-};
-
-function labelForAction(action) {
-  if (ACTION_LABELS[action]) return ACTION_LABELS[action];
-  const cat = state.catalog.find((c) => c.action === action);
-  return cat ? cat.label : action;
-}
-
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "";
-  if (bytes < 1024) return `${bytes} o`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} Ko`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
-}
-
-function formatElapsed(ms) {
-  const secs = Math.max(0, Math.floor(ms / 1000));
-  const mm = String(Math.floor(secs / 60)).padStart(2, "0");
-  const ss = String(secs % 60).padStart(2, "0");
-  return `${mm}:${ss}`;
-}
-
-function makeJobId(prefix = "job") {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-const $ = (id) => document.getElementById(id);
-
-function escapeHtml(val) {
-  return String(val ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function showToast(msg, duration = 3500) {
-  const el = $("toast");
-  el.textContent = msg;
-  el.classList.remove("hidden");
-  clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.add("hidden"), duration);
-}
-
-async function api(url, options = {}) {
-  const res = await fetch(url, options);
-  const data = await res.json();
-  if (res.status === 401 && data.locked) {
-    showPinLockOverlay(data);
-    throw new Error(data.error || "Activation requise");
-  }
-  if (!res.ok) throw new Error(data.error || "Erreur API");
-  return data;
-}
-
-function updateStepper(stage) {
-  const steps = [$("step-1"), $("step-2"), $("step-3")];
-  steps.forEach((el, idx) => {
-    if (!el) return;
-    el.classList.remove("active", "done");
-    const num = idx + 1;
-    if (num < stage) el.classList.add("done");
-    else if (num === stage) el.classList.add("active");
-  });
-}
+// PrintGuard Studio — Application Bootstrap, Preflight, Actions & Event Bindings
 
 function applyRuntimeModeUi(info) {
   if (!info) return;
@@ -234,10 +117,6 @@ function hidePinLockOverlay() {
   if ($("pin-setup-error")) $("pin-setup-error").classList.add("hidden");
 }
 
-function getSelectedProfile() {
-  const pid = $("profile-select").value || "offset_cmyk_300";
-  return state.profiles.find((p) => p.id === pid) || state.profiles[0] || null;
-}
 
 async function bootstrap() {
   const auth = await api("/api/auth/status");
@@ -361,17 +240,24 @@ function renderProfiles() {
       $("hf-profile").value = state.hotfolder.config.profile_id;
     }
   }
+  if ($("hf-new-profile")) {
+    $("hf-new-profile").innerHTML = opts;
+  }
 }
 
 function renderActionLists() {
+  const alOpts = state.actionLists
+    .map((al) => `<option value="${escapeHtml(al.id)}">${escapeHtml(al.name)}</option>`)
+    .join("");
   const hfSel = $("hf-action-list");
   if (hfSel) {
-    hfSel.innerHTML = state.actionLists
-      .map((al) => `<option value="${escapeHtml(al.id)}">${escapeHtml(al.name)}</option>`)
-      .join("");
+    hfSel.innerHTML = alOpts;
     if (state.hotfolder?.config?.action_list_id) {
       hfSel.value = state.hotfolder.config.action_list_id;
     }
+  }
+  if ($("hf-new-action")) {
+    $("hf-new-action").innerHTML = alOpts;
   }
   const listEl = $("action-cards-list");
   listEl.innerHTML = state.actionLists
@@ -485,358 +371,6 @@ function renderBuilderSteps() {
   );
 }
 
-function setSyncStatus(text, mode = "ready") {
-  const el = $("sync-status");
-  if (!el) return;
-  el.textContent = text;
-  el.classList.remove("is-busy", "is-loading", "is-fixing", "is-recheck", "is-error");
-  if (mode === "loading") el.classList.add("is-busy", "is-loading");
-  else if (mode === "fixing") el.classList.add("is-busy", "is-fixing");
-  else if (mode === "recheck") el.classList.add("is-busy", "is-recheck");
-  else if (mode === "error") el.classList.add("is-error");
-}
-
-function setButtonLoading(btn, loading, loadingLabel = "") {
-  if (!btn) return;
-  if (loading) {
-    if (!btn.dataset.origHtml) {
-      btn.dataset.origHtml = btn.innerHTML;
-    }
-    btn.disabled = true;
-    btn.classList.add("is-loading");
-    btn.innerHTML = `<span class="btn-spinner"></span><span>${escapeHtml(loadingLabel || btn.textContent.trim())}</span>`;
-  } else {
-    btn.classList.remove("is-loading");
-    if (btn.dataset.origHtml) {
-      btn.innerHTML = btn.dataset.origHtml;
-      delete btn.dataset.origHtml;
-    }
-  }
-}
-
-function getPhaseVisualHtml(phase) {
-  switch (phase) {
-    case "select":
-      return `<div class="anim-select"><span class="ripple"></span><span class="ripple r2"></span><span class="folder-glyph"></span></div>`;
-    case "upload":
-      return `<div class="anim-upload"><span class="orbit-ring"></span><div class="doc-box"><span class="upload-arrow">↑</span></div></div>`;
-    case "fix":
-      return `<div class="anim-cmyk"><div class="cmyk-rotor"><span class="ink ink-c"></span><span class="ink ink-m"></span><span class="ink ink-y"></span><span class="ink ink-k"></span></div><div class="cmyk-core">⚡</div></div>`;
-    case "save":
-      return `<div class="anim-save"><span class="save-ring"></span><div class="save-doc">↓</div></div>`;
-    case "recheck":
-      return `<div class="anim-scan is-recheck"><span class="scan-line-bar"></span><span class="scan-line-bar short"></span><span class="scan-line-bar"></span><span class="laser"></span></div>`;
-    case "render":
-      return `<div class="anim-render"><span></span><span></span><span></span><span></span></div>`;
-    case "analyze":
-    default:
-      return `<div class="anim-scan"><span class="scan-line-bar"></span><span class="scan-line-bar short"></span><span class="scan-line-bar"></span><span class="laser"></span></div>`;
-  }
-}
-
-function renderLoaderSteps(steps, activeStepIndex, layout) {
-  const listEl = $("op-loader-steps");
-  if (!listEl) return;
-  listEl.className = `op-loader-steps ${layout === "checklist" ? "checklist" : "horizontal"}`;
-  if (!steps || !steps.length) {
-    listEl.innerHTML = "";
-    return;
-  }
-  listEl.innerHTML = steps
-    .map((label, idx) => {
-      const cls = idx < activeStepIndex ? "is-done" : idx === activeStepIndex ? "is-active" : "is-pending";
-      if (layout === "checklist") {
-        const icon =
-          cls === "is-done"
-            ? "✓"
-            : cls === "is-active"
-              ? `<span class="mini-spinner"></span>`
-              : `<span class="op-step-dot"></span>`;
-        return `<li class="op-step ${cls}"><span class="op-step-icon">${icon}</span><span>${escapeHtml(label)}</span></li>`;
-      }
-      const prefix = cls === "is-done" ? "✓" : `${idx + 1}.`;
-      return `<li class="op-step ${cls}"><span>${prefix}</span><span>${escapeHtml(label)}</span></li>`;
-    })
-    .join("");
-}
-
-function renderOperationLoaderState() {
-  const cfg = state.activeLoader;
-  if (!cfg) return;
-  const overlay = $("operation-loader");
-  const card = $("op-loader-card");
-  const visual = $("op-loader-visual");
-  const badgeEl = $("op-loader-phase-badge");
-  const titleEl = $("op-loader-title");
-  const detailEl = $("op-loader-detail");
-  const fillEl = $("op-progress-fill");
-  const pctEl = $("op-progress-percent");
-
-  overlay.classList.remove("hidden");
-  card.dataset.phase = cfg.phase || "analyze";
-  if (visual.dataset.renderedPhase !== cfg.phase) {
-    visual.dataset.phase = cfg.phase;
-    visual.dataset.renderedPhase = cfg.phase;
-    visual.innerHTML = getPhaseVisualHtml(cfg.phase);
-  }
-
-  badgeEl.textContent = cfg.badge || "Traitement";
-  titleEl.textContent = cfg.title || "Chargement…";
-  detailEl.textContent = cfg.detail || "";
-
-  if (cfg.indeterminate) {
-    fillEl.classList.add("indeterminate");
-    fillEl.style.width = "42%";
-    pctEl.textContent = "En attente…";
-  } else {
-    fillEl.classList.remove("indeterminate");
-    const pct = Math.max(0, Math.min(100, Math.round(cfg.percent ?? 0)));
-    fillEl.style.width = `${pct}%`;
-    pctEl.textContent = `${pct}%`;
-  }
-
-  const layout = cfg.workflow === "fix" ? "checklist" : "horizontal";
-  renderLoaderSteps(cfg.steps || [], cfg.activeStepIndex ?? 0, layout);
-}
-
-function showOperationLoader(cfg) {
-  state.pendingLoaderCloseOnRender = false;
-  state.activeLoader = { ...cfg };
-  state.loaderStartedAt = Date.now();
-  $("op-progress-elapsed").textContent = "00:00";
-  clearInterval(state.loaderTimer);
-  state.loaderTimer = setInterval(() => {
-    if (!state.activeLoader) return;
-    $("op-progress-elapsed").textContent = formatElapsed(Date.now() - state.loaderStartedAt);
-  }, 1000);
-  renderOperationLoaderState();
-}
-
-function updateOperationLoader(patch) {
-  if (!state.activeLoader) {
-    showOperationLoader(patch);
-    return;
-  }
-  state.activeLoader = { ...state.activeLoader, ...patch };
-  renderOperationLoaderState();
-}
-
-function hideOperationLoader() {
-  clearInterval(state.loaderTimer);
-  state.loaderTimer = null;
-  stopProgressPolling();
-  state.activeLoader = null;
-  state.pendingLoaderCloseOnRender = false;
-  const overlay = $("operation-loader");
-  if (overlay) overlay.classList.add("hidden");
-  const visual = $("op-loader-visual");
-  if (visual) delete visual.dataset.renderedPhase;
-}
-
-function stopProgressPolling() {
-  if (state.progressPoller) {
-    clearInterval(state.progressPoller.timer);
-    state.progressPoller.stopped = true;
-    state.progressPoller = null;
-  }
-}
-
-function startProgressPolling(jobId, onProgress) {
-  stopProgressPolling();
-  const token = { stopped: false, inFlight: false, timer: null };
-  state.progressPoller = token;
-
-  const pollOnce = async () => {
-    if (token.stopped || token.inFlight) return;
-    token.inFlight = true;
-    try {
-      const res = await fetch(`/api/progress?job_id=${encodeURIComponent(jobId)}`);
-      if (!res.ok || token.stopped) return;
-      const data = await res.json();
-      if (!token.stopped && data && data.stage && data.stage !== "idle") {
-        onProgress(data);
-      }
-    } catch {
-      // Ignore transient poll errors
-    } finally {
-      token.inFlight = false;
-    }
-  };
-
-  token.timer = setInterval(pollOnce, 200);
-  pollOnce();
-}
-
-function uploadPdfWithProgress(file, onPercent) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/upload-pdf", true);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && e.total > 0) {
-        onPercent(Math.round((e.loaded / e.total) * 100));
-      }
-    };
-    xhr.onload = () => {
-      let data = {};
-      try {
-        data = JSON.parse(xhr.responseText || "{}");
-      } catch {
-        data = {};
-      }
-      if (xhr.status === 401 && data.locked) {
-        showPinLockOverlay(data);
-        reject(new Error(data.error || "Activation requise"));
-        return;
-      }
-      if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(data.error || "Erreur lors de l'import du PDF"));
-        return;
-      }
-      resolve(data);
-    };
-    xhr.onerror = () => reject(new Error("Erreur réseau lors de l'import du PDF"));
-    const fd = new FormData();
-    fd.append("file", file);
-    xhr.send(fd);
-  });
-}
-
-function renderEmptyCanvasPrompt() {
-  $("empty-canvas").innerHTML = `
-    <div class="empty-card">
-      <div class="empty-icon">📄</div>
-      <h2>Glissez-déposez un PDF ici</h2>
-      <p>Ou déposez vos PDF dans <strong>PrintGuard - Dépôt</strong> sur le Bureau, ou lancez <strong>Modules externes / Extensions → PrintGuard Pro</strong> depuis Acrobat Pro 26.1.</p>
-    </div>`;
-}
-
-function renderHotfolder() {
-  const hf = state.hotfolder;
-  if (!hf) return;
-  const cfg = hf.config || {};
-  const dot = $("hf-status-dot");
-  const titleEl = $("hf-status-title");
-  const subEl = $("hf-status-sub");
-
-  dot.classList.remove("is-paused", "is-busy");
-  if (hf.current_job) {
-    dot.classList.add("is-busy");
-    titleEl.textContent = `Traitement : ${hf.current_job.file_name}`;
-    subEl.textContent = "Correction prépresse en cours…";
-  } else if (cfg.enabled) {
-    titleEl.textContent = hf.running ? "Hotfolder actif" : "Hotfolder prêt";
-    subEl.textContent = "PrintGuard - Dépôt → PrintGuard - Sortie";
-  } else {
-    dot.classList.add("is-paused");
-    titleEl.textContent = "Hotfolder en pause";
-    subEl.textContent = "Réactivez pour surveiller le dossier Dépôt";
-  }
-
-  $("chk-hotfolder-enabled").checked = Boolean(cfg.enabled);
-  if (cfg.action_list_id && $("hf-action-list").querySelector(`option[value="${CSS.escape(cfg.action_list_id)}"]`)) {
-    $("hf-action-list").value = cfg.action_list_id;
-  }
-  if (cfg.profile_id && $("hf-profile").querySelector(`option[value="${CSS.escape(cfg.profile_id)}"]`)) {
-    $("hf-profile").value = cfg.profile_id;
-  }
-  $("hf-opt-html").checked = Boolean(cfg.generate_html_report);
-  $("hf-opt-annotated").checked = Boolean(cfg.generate_annotated_pdf);
-  $("hf-opt-acrobat").checked = Boolean(cfg.open_in_acrobat);
-  $("hf-opt-notify").checked = cfg.notify_macos !== false;
-
-  const warnEl = $("hf-desktop-warn");
-  if (!hf.desktop_links_ok) {
-    warnEl.textContent = "Les raccourcis Bureau sont absents ou incomplets. Cliquez sur « 🖥️ Icônes » pour les recréer.";
-    warnEl.classList.remove("hidden");
-  } else {
-    warnEl.classList.add("hidden");
-  }
-
-  const listEl = $("hf-history-list");
-  const history = hf.history || [];
-  if (!history.length) {
-    listEl.innerHTML = `<div class="empty-hint">Déposez un PDF dans « PrintGuard - Dépôt » sur votre Bureau.</div>`;
-    return;
-  }
-
-  listEl.innerHTML = history
-    .map((job) => {
-      const st = String(job.status || "").toLowerCase();
-      const badgeCls = st === "passed" ? "passed" : st === "warning" ? "warning" : "error";
-      const badgeText =
-        job.status === "PASSED"
-          ? "Conforme"
-          : job.status === "WARNING"
-            ? `${job.warnings} alert.`
-            : job.status === "ERROR"
-              ? "Erreur"
-              : `${job.errors} err.`;
-      return `
-        <div class="hf-job-item ${escapeHtml(st)}">
-          <div class="row-between">
-            <span class="hf-job-name">${escapeHtml(job.output_name || job.source_name)}</span>
-            <span class="badge-${badgeCls === "warning" ? "warn" : badgeCls === "passed" ? "ok" : "err"}">${escapeHtml(badgeText)}</span>
-          </div>
-          <div class="hf-job-meta">${escapeHtml(job.timestamp || "")}${job.duration_sec ? ` · ${escapeHtml(job.duration_sec)} s` : ""}</div>
-          ${job.error_message ? `<div class="hf-job-meta" style="color:#fca5a5;">${escapeHtml(job.error_message)}</div>` : ""}
-          ${
-            job.output_path
-              ? `<div class="hf-job-actions">
-                  ${
-                    job.status !== "ERROR"
-                      ? `<button class="btn btn-secondary btn-compact flex-1 hf-inspect-btn" data-path="${escapeHtml(job.output_path)}">🔍 Inspecter</button>`
-                      : ""
-                  }
-                  <button class="btn btn-ghost btn-compact hf-finder-btn" data-path="${escapeHtml(job.output_path)}">📂 Finder</button>
-                </div>`
-              : ""
-          }
-        </div>`;
-    })
-    .join("");
-
-  listEl.querySelectorAll(".hf-inspect-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const p = btn.dataset.path;
-      if (!p) return;
-      state.pdfPath = p;
-      state.currentPage = 1;
-      await runPreflight({ fileName: p.split("/").pop() });
-    });
-  });
-
-  listEl.querySelectorAll(".hf-finder-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const p = btn.dataset.path;
-      if (!p) return;
-      try {
-        await api("/api/hotfolder/open", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ target: "file", path: p }),
-        });
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  });
-}
-
-async function saveHotfolderConfig(patch) {
-  try {
-    const res = await api("/api/hotfolder/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
-    state.hotfolder = res;
-    state.lastHotfolderTs = res.last_event_ts || state.lastHotfolderTs;
-    renderHotfolder();
-    showToast("Configuration Hotfolder mise à jour");
-  } catch (err) {
-    showToast(err.message);
-  }
-}
 
 function renderIssuesSkeleton() {
   $("issues-list").innerHTML = `
@@ -863,12 +397,27 @@ function enablePdfControls(enabled) {
   });
   $("btn-run-custom-steps").disabled = !(enabled && state.builderSteps.length);
   document.querySelectorAll(".run-al-btn, .quick-fix-btn").forEach((btn) => (btn.disabled = !enabled));
+  updateToolbarButtonsState();
 }
 
 function prepareNewFileUi(fileName) {
   state.analysis = null;
   state.highlightBbox = null;
+  state.pageElements = [];
+  state.pageSpotColors = [];
+  state.elementsCacheKey = null;
+  state.selectedIds = [];
+  state.overlappingIds = [];
+  state.hoveredId = null;
+  state.editorDraft = null;
+  state.separations = [];
+  state.enabledPlates = null;
+  state.separationsCacheKey = null;
+  hideInkProbeHud();
+  setCompareEnabled(false);
+  renderSeparationsPanel();
   enablePdfControls(false);
+  renderSelectedObjectEditor();
   updateStepper(2);
   $("page-stage").classList.add("hidden");
   $("page-img").removeAttribute("src");
@@ -1175,207 +724,6 @@ function renderAssets() {
     : `<div class="empty-hint">Aucune police détectée.</div>`;
 }
 
-function fitPageToViewport() {
-  const img = $("page-img");
-  const vp = $("viewport");
-  if (!img || !img.naturalWidth || !img.naturalHeight || !vp) return;
-  const availW = Math.max(200, vp.clientWidth - 56);
-  const availH = Math.max(200, vp.clientHeight - 104);
-  const ratio = Math.min(availW / img.naturalWidth, availH / img.naturalHeight, 1.5);
-  state.zoom = Math.max(0.25, Math.round(ratio * 100) / 100);
-  $("page-stage").style.transform = `scale(${state.zoom})`;
-  $("zoom-label").textContent = `${Math.round(state.zoom * 100)}%`;
-}
-
-function renderPage() {
-  if (!state.analysis) return;
-  const total = state.analysis.document.page_count;
-  $("page-indicator").textContent = `Page ${state.currentPage} / ${total}`;
-  $("btn-prev-page").disabled = state.currentPage <= 1;
-  $("btn-next-page").disabled = state.currentPage >= total;
-
-  $("empty-canvas").classList.add("hidden");
-  $("page-stage").classList.remove("hidden");
-
-  const tacOn = $("chk-tac").checked ? "1" : "0";
-  const prof = getSelectedProfile();
-  const tacLimit = prof?.rules?.max_tac_percent || 300;
-  const img = $("page-img");
-  const targetPageNum = state.currentPage;
-  const token = ++state.renderToken;
-  const pageLoader = $("page-render-loader");
-  const pageLoaderLabel = $("page-render-label");
-  const fullOverlayVisible = !$("operation-loader").classList.contains("hidden");
-  if (pageLoader && !fullOverlayVisible) {
-    pageLoaderLabel.textContent = tacOn === "1" ? "Calcul de la carte d'encrage TAC…" : `Rendu de la page ${targetPageNum}…`;
-    pageLoader.classList.remove("hidden");
-  }
-
-  img.onload = () => {
-    if (token !== state.renderToken) return;
-    if (state.autoFitPending) {
-      state.autoFitPending = false;
-      fitPageToViewport();
-    } else {
-      $("page-stage").style.transform = `scale(${state.zoom})`;
-      $("zoom-label").textContent = `${Math.round(state.zoom * 100)}%`;
-    }
-    renderOverlay();
-    if (pageLoader) pageLoader.classList.add("hidden");
-    if (state.pendingLoaderCloseOnRender) {
-      hideOperationLoader();
-    }
-  };
-  img.onerror = () => {
-    if (token !== state.renderToken) return;
-    if (pageLoader) pageLoader.classList.add("hidden");
-    if (state.pendingLoaderCloseOnRender) {
-      hideOperationLoader();
-    }
-    showToast("Impossible d'afficher l'aperçu de la page.");
-  };
-  img.src = `/api/page-image?path=${encodeURIComponent(state.pdfPath)}&page=${targetPageNum}&dpi=130&tac=${tacOn}&tac_limit=${encodeURIComponent(tacLimit)}&t=${Date.now()}`;
-
-  const pageData = state.analysis.pages.find((p) => p.page === targetPageNum);
-  if (pageData && pageData.objects_deferred) {
-    api(`/api/page-objects?path=${encodeURIComponent(state.pdfPath)}&page=${targetPageNum}`)
-      .then((res) => {
-        pageData.objects = res.objects || [];
-        pageData.objects_deferred = false;
-        if (state.currentPage === targetPageNum) {
-          renderOverlay();
-        }
-      })
-      .catch(() => {});
-  }
-
-  updateInspectorForPage();
-}
-
-function renderOverlay() {
-  const svg = $("page-overlay");
-  const pageData = state.analysis.pages.find((p) => p.page === state.currentPage);
-  if (!pageData) return;
-
-  const disp = pageData.display_rect_pt || pageData.boxes_pt.MediaBox;
-  const w = disp[2] - disp[0];
-  const h = disp[3] - disp[1];
-  svg.setAttribute("viewBox", `${disp[0]} ${disp[1]} ${w} ${h}`);
-
-  let html = "";
-
-  if ($("chk-boxes").checked) {
-    const drawBox = (pts, stroke, dash = "") =>
-      `<rect x="${pts[0]}" y="${pts[1]}" width="${pts[2] - pts[0]}" height="${pts[3] - pts[1]}" fill="none" stroke="${stroke}" stroke-width="1.2" ${dash ? `stroke-dasharray="${dash}"` : ""} />`;
-    html += drawBox(pageData.boxes_pt.MediaBox, "#3b82f6");
-    html += drawBox(pageData.boxes_pt.BleedBox, "#ef4444", "5 3");
-    html += drawBox(pageData.boxes_pt.TrimBox, "#10b981");
-  }
-
-  if ($("chk-issues").checked) {
-    for (const iss of state.analysis.issues) {
-      if (iss.page === state.currentPage && iss.bbox_pt) {
-        const b = iss.bbox_pt;
-        const color = iss.severity === "error" ? "#f43f5e" : "#f59e0b";
-        html += `<rect x="${b[0]}" y="${b[1]}" width="${Math.max(4, b[2] - b[0])}" height="${Math.max(4, b[3] - b[1])}" fill="${color}" fill-opacity="0.14" stroke="${color}" stroke-width="1.6" />`;
-      }
-    }
-  }
-
-  if ($("chk-objects").checked) {
-    for (const obj of pageData.objects || []) {
-      const b = obj.bbox_pt;
-      html += `<rect class="obj-hit" data-oid="${escapeHtml(obj.id)}" x="${b[0]}" y="${b[1]}" width="${Math.max(4, b[2] - b[0])}" height="${Math.max(4, b[3] - b[1])}" fill="transparent" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="0.8" style="cursor:pointer" />`;
-    }
-  }
-
-  if (state.highlightBbox) {
-    const b = state.highlightBbox;
-    html += `<rect x="${b[0]}" y="${b[1]}" width="${Math.max(6, b[2] - b[0])}" height="${Math.max(6, b[3] - b[1])}" fill="#f43f5e" fill-opacity="0.25" stroke="#fff" stroke-width="2.2" />`;
-  }
-
-  svg.innerHTML = html;
-
-  svg.querySelectorAll(".obj-hit").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const obj = (pageData.objects || []).find((o) => o.id === el.dataset.oid);
-      if (obj) {
-        state.highlightBbox = obj.bbox_pt;
-        renderOverlay();
-        showSelectedObject(obj);
-      }
-    });
-  });
-
-  svg.onclick = (e) => {
-    const rect = svg.getBoundingClientRect();
-    const ptX = disp[0] + ((e.clientX - rect.left) / rect.width) * w;
-    const ptY = disp[1] + ((e.clientY - rect.top) / rect.height) * h;
-    const hit = (pageData.objects || []).find(
-      (o) => ptX >= o.bbox_pt[0] && ptX <= o.bbox_pt[2] && ptY >= o.bbox_pt[1] && ptY <= o.bbox_pt[3]
-    );
-    if (hit) {
-      state.highlightBbox = hit.bbox_pt;
-      renderOverlay();
-      showSelectedObject(hit);
-    }
-  };
-}
-
-function showSelectedObject(obj) {
-  const rows = [
-    ["Type", obj.type.toUpperCase()],
-    ["Position (mm)", `X:${obj.bbox_mm.x0} Y:${obj.bbox_mm.y0} (${obj.bbox_mm.width_mm}×${obj.bbox_mm.height_mm})`],
-  ];
-  if (obj.type === "image") {
-    rows.push(["Résolution", `${obj.effective_dpi} DPI (${obj.pixels})`]);
-    rows.push(["Espace couleur", obj.colorspace]);
-  } else if (obj.type === "text") {
-    rows.push(["Texte", obj.text]);
-    rows.push(["Police / Corps", `${obj.font} · ${obj.size_pt} pt`]);
-  } else if (obj.type === "vector") {
-    rows.push(["Épaisseur filet", obj.stroke_pt != null ? `${obj.stroke_pt} pt` : "—"]);
-    rows.push(["Opacité", `Fond ${obj.fill_opacity} / Contour ${obj.stroke_opacity}`]);
-  }
-  $("selected-object-box").innerHTML = rows
-    .map(([k, v]) => `<div class="kv"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`)
-    .join("");
-}
-
-function updateInspectorForPage() {
-  const p = state.analysis.pages.find((x) => x.page === state.currentPage);
-  if (!p) return;
-  const trim = p.boxes_mm.TrimBox;
-  const media = p.boxes_mm.MediaBox;
-  const bleed = p.bleed_margins_mm;
-
-  $("page-boxes-summary").innerHTML = `
-    <div class="kv"><span>MediaBox</span><strong>${escapeHtml(media.width_mm)} × ${escapeHtml(media.height_mm)} mm</strong></div>
-    <div class="kv"><span>TrimBox</span><strong>${escapeHtml(trim.width_mm)} × ${escapeHtml(trim.height_mm)} mm</strong></div>
-    <div class="kv"><span>Fond perdu</span><strong>G:${escapeHtml(bleed.left)} D:${escapeHtml(bleed.right)} H:${escapeHtml(bleed.top)} B:${escapeHtml(bleed.bottom)} mm</strong></div>
-  `;
-  $("box-x0").value = trim.x0;
-  $("box-y0").value = trim.y0;
-  $("box-w").value = trim.width_mm;
-  $("box-h").value = trim.height_mm;
-
-  // TAC Gauge
-  const maxTac = Number(p.tac.max_tac_percent || 0);
-  const pctWidth = Math.min(100, Math.max(0, (maxTac / 400) * 100));
-  const fillEl = $("tac-bar-fill");
-  fillEl.style.width = `${pctWidth}%`;
-  fillEl.style.background = maxTac > 300 ? "var(--err)" : maxTac > 270 ? "var(--warn)" : "var(--ok)";
-  $("tac-max-label").textContent = `${maxTac}%`;
-
-  $("page-tac-card").innerHTML = `
-    <div class="kv"><span>TAC moyen</span><strong>${escapeHtml(p.tac.mean_tac_percent)}%</strong></div>
-    <div class="kv"><span>Zone > limite</span><strong>${escapeHtml(p.tac.over_limit_percent)}%</strong></div>
-    <div class="kv"><span>Espaces couleur</span><strong>${escapeHtml((p.resources.colorspaces || []).join(", ") || "—")}</strong></div>
-    <div class="kv"><span>Transparences</span><strong>${p.resources.has_transparency ? "Oui" : "Non"}</strong></div>
-    <div class="kv"><span>Surimpression</span><strong>${p.resources.has_overprint ? "Active" : "Non"}</strong></div>
-  `;
-}
 
 async function executeSteps(steps, openInAcrobat = false, options = {}) {
   if (!state.pdfPath || !steps || !steps.length) return;
@@ -1443,6 +791,7 @@ async function executeSteps(steps, openInAcrobat = false, options = {}) {
   });
 
   try {
+    const prevPath = state.pdfPath;
     const res = await api("/api/run-action-list", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1470,7 +819,11 @@ async function executeSteps(steps, openInAcrobat = false, options = {}) {
         activeStepIndex: steps.length + 2,
       });
       state.pendingLoaderCloseOnRender = true;
+      if (res.output_path && res.output_path !== prevPath) {
+        state.compareBeforePath = prevPath;
+      }
       applyAnalysis(res.analysis, state.currentPage, false);
+      updateToolbarButtonsState();
     } else {
       hideOperationLoader();
     }
@@ -1572,6 +925,8 @@ $("btn-browse").addEventListener("click", async () => {
     const res = await api("/api/browse-pdf", { method: "POST" });
     if (res.path) {
       const fileName = res.path.split(/[\\/]/).pop();
+      state.editHistory = [];
+      state.compareBeforePath = null;
       state.pdfPath = res.path;
       state.currentPage = 1;
       prepareNewFileUi(fileName);
@@ -1595,6 +950,8 @@ $("btn-browse").addEventListener("click", async () => {
 
 async function uploadAndAnalyzeFile(file) {
   state.busy = true;
+  state.editHistory = [];
+  state.compareBeforePath = null;
   state.currentPage = 1;
   prepareNewFileUi(file.name);
   setSyncStatus("Import…", "loading");
@@ -1813,6 +1170,7 @@ $("btn-apply-boxes").addEventListener("click", async () => {
   });
 
   try {
+    const prevPath = state.pdfPath;
     const res = await api("/api/inspector/update-boxes", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1840,7 +1198,11 @@ $("btn-apply-boxes").addEventListener("click", async () => {
       activeStepIndex: 2,
     });
     state.pendingLoaderCloseOnRender = true;
+    if (res.output_path && res.output_path !== prevPath) {
+      state.compareBeforePath = prevPath;
+    }
     applyAnalysis(res.analysis, state.currentPage, false);
+    updateToolbarButtonsState();
     showToast("Boîtes mises à jour dans un nouveau PDF.");
     setSyncStatus("Corrigé", "ready");
   } catch (err) {
@@ -1886,15 +1248,76 @@ $("btn-zoom-out").addEventListener("click", () => {
   $("zoom-label").textContent = `${Math.round(state.zoom * 100)}%`;
 });
 
-["chk-boxes", "chk-issues", "chk-objects"].forEach((id) =>
-  $(id).addEventListener("change", () => state.analysis && renderOverlay())
+["chk-boxes", "chk-safe", "chk-issues", "chk-objects"].forEach((id) =>
+  $(id)?.addEventListener("change", () => state.analysis && renderOverlay())
 );
-$("chk-tac").addEventListener("change", () => state.analysis && renderPage());
+$("chk-tac").addEventListener("change", () => {
+  if (!state.analysis) return;
+  const wasPreview = state.previewActive;
+  renderPage();
+  if (wasPreview) {
+    scheduleLiveColorPreview(true);
+  }
+});
+
+$("chk-plate-gray")?.addEventListener("change", (e) => {
+  state.plateGray = e.target.checked;
+  if (state.analysis) renderPage();
+});
+
+$("btn-plates-all")?.addEventListener("click", () => {
+  state.enabledPlates = null;
+  state.plateGray = false;
+  if ($("chk-plate-gray")) $("chk-plate-gray").checked = false;
+  renderSeparationsPanel();
+  if (state.analysis) renderPage();
+});
+
+// Selection toolbar handlers
+document.querySelectorAll(".tool-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setToolMode(btn.dataset.tool));
+});
+document.querySelectorAll(".filter-mini").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".filter-mini").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.selectTypeFilter = btn.dataset.typeFilter;
+    state.hoveredId = null;
+    renderOverlay();
+  });
+});
+$("btn-clear-selection")?.addEventListener("click", clearElementSelection);
+$("btn-toolbar-delete")?.addEventListener("click", deleteSelectedElements);
+$("btn-undo-edit")?.addEventListener("click", undoLastElementEdit);
+$("btn-compare-toggle")?.addEventListener("click", () => setCompareEnabled(!state.compareEnabled));
+
+// Draggable Before / After divider
+$("compare-divider")?.addEventListener("mousedown", (e) => {
+  e.preventDefault();
+  const stage = $("page-stage");
+  if (!stage) return;
+  const onMove = (ev) => {
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+    state.compareSplitPct = Math.max(2, Math.min(98, pct));
+    updateCompareClip();
+  };
+  const onUp = () => {
+    window.removeEventListener("mousemove", onMove);
+    window.removeEventListener("mouseup", onUp);
+  };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+});
 
 // Keyboard shortcuts (ignored inside inputs or when PIN modal is open)
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     $("export-menu").classList.add("hidden");
+    if (state.selectedIds.length) {
+      clearElementSelection();
+    }
     return;
   }
   const tag = (document.activeElement?.tagName || "").toUpperCase();
@@ -1902,7 +1325,25 @@ document.addEventListener("keydown", (e) => {
   if (!$("pin-lock-overlay").classList.contains("hidden")) return;
   if (!state.analysis) return;
 
-  if (e.key === "ArrowLeft") {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    undoLastElementEdit();
+    return;
+  }
+  if (e.key === "Delete" || e.key === "Backspace") {
+    if (state.selectedIds.length) {
+      e.preventDefault();
+      deleteSelectedElements();
+    }
+    return;
+  }
+  if (e.key.toLowerCase() === "v") {
+    setToolMode("select");
+  } else if (e.key.toLowerCase() === "m") {
+    setToolMode("marquee");
+  } else if (e.key.toLowerCase() === "i") {
+    setToolMode("eyedropper");
+  } else if (e.key === "ArrowLeft") {
     e.preventDefault();
     goPrevPage();
   } else if (e.key === "ArrowRight") {
@@ -2009,6 +1450,8 @@ window.printguardHandleExternalPdf = async function (filePath) {
     });
     const resolvedPath = res.path || filePath;
     const fileName = resolvedPath.split(/[\\/]/).pop();
+    state.editHistory = [];
+    state.compareBeforePath = null;
     state.pdfPath = resolvedPath;
     state.currentPage = 1;
     prepareNewFileUi(fileName);
@@ -2061,6 +1504,35 @@ $("hf-opt-html").addEventListener("change", (e) => saveHotfolderConfig({ generat
 $("hf-opt-annotated").addEventListener("change", (e) => saveHotfolderConfig({ generate_annotated_pdf: e.target.checked }));
 $("hf-opt-acrobat").addEventListener("change", (e) => saveHotfolderConfig({ open_in_acrobat: e.target.checked }));
 $("hf-opt-notify").addEventListener("change", (e) => saveHotfolderConfig({ notify_macos: e.target.checked }));
+$("hf-opt-route")?.addEventListener("change", (e) => saveHotfolderConfig({ route_by_status: e.target.checked }));
+
+$("btn-hf-add-folder")?.addEventListener("click", async () => {
+  const nameInput = $("hf-new-name");
+  const actionSel = $("hf-new-action");
+  const profSel = $("hf-new-profile");
+  const routeChk = $("hf-new-route");
+  const name = (nameInput?.value || "").trim() || "Nouveau dossier";
+  try {
+    await api("/api/hotfolder/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        action_list_id: actionSel?.value || "prepare_offset_print",
+        profile_id: profSel?.value || "offset_cmyk_300",
+        route_by_status: Boolean(routeChk?.checked),
+        enabled: true,
+      }),
+    });
+    if (nameInput) nameInput.value = "";
+    const hf = await api("/api/hotfolder/status");
+    state.hotfolder = hf;
+    renderHotfolder();
+    showToast(`Hotfolder « ${name} » créé !`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
 
 $("btn-hf-open-in").addEventListener("click", async () => {
   try {
